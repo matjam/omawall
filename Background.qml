@@ -592,6 +592,7 @@ Item {
     applyPerScreen(picks, instant === true)
     syncCurrentLink(picks)
     topUpQueues(picks)
+    if (instant === true || !hasIncoming()) preProbeNextPicks()
     if (autoTheme) requestTheme(primaryPick(picks))
   }
 
@@ -667,6 +668,7 @@ Item {
     applyPerScreen(picks, true)
     syncCurrentLink(picks)
     topUpQueues(picks)
+    preProbeNextPicks()
     if (autoTheme) requestTheme(primaryPick(picks))
   }
 
@@ -771,28 +773,101 @@ Item {
 
   // --------------------------------------------------------- transitioning
 
-  function recordNativeSize(path, width, height) {
+  // Parse batched `magick identify -ping -format "%[scene] %w %h %i\n"` output.
+  // Only scene 0 is recorded (so multi-frame GIFs do not overwrite frame 0 with
+  // sub-frame canvas dimensions). Because ImageMagick aborts left-to-right at
+  // the first unreadable/missing/colon-prefixed file, all paths parsed before
+  // the failure are kept, only the first unparsed path is marked failed (0x0),
+  // and any subsequent unparsed paths stay queued for retry.
+  function parseIdentifyBatch(output, batch) {
+    var wanted = ({})
+    for (var i = 0; i < batch.length; i++) wanted[batch[i]] = true
+
+    var resolved = ({})
+    var lines = String(output || "").split(/\r?\n/)
+    for (var j = 0; j < lines.length; j++) {
+      var line = lines[j]
+      if (!line) continue
+      var match = line.match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/)
+      if (!match || match[1] !== "0") continue
+      var width = parseInt(match[2], 10)
+      var height = parseInt(match[3], 10)
+      var path = match[4]
+      if (!wanted[path] || resolved[path] !== undefined) continue
+      if (width > 0 && height > 0) resolved[path] = { width: width, height: height }
+    }
+
+    var unparsed = []
+    for (var k = 0; k < batch.length; k++) {
+      if (resolved[batch[k]] === undefined) unparsed.push(batch[k])
+    }
+
+    return {
+      resolved: resolved,
+      failedPath: unparsed.length > 0 ? unparsed[0] : "",
+      remaining: unparsed.length > 1 ? unparsed.slice(1) : []
+    }
+  }
+
+  function recordNativeSizes(entries) {
+    var hasEntry = false
+    for (var k in entries) { hasEntry = true; break }
+    if (!hasEntry) return
     var known = ({})
-    for (var k in nativeSizes) known[k] = nativeSizes[k]
-    known[path] = { width: width > 0 ? width : 0, height: height > 0 ? height : 0 }
+    for (var existing in nativeSizes) known[existing] = nativeSizes[existing]
+    for (var path in entries) {
+      var sz = entries[path]
+      known[path] = {
+        width: (sz && sz.width > 0) ? sz.width : 0,
+        height: (sz && sz.height > 0) ? sz.height : 0
+      }
+    }
     nativeSizes = known
   }
 
-  function requestNativeSize(path) {
-    path = String(path || "")
-    if (!path || path.charAt(0) !== "/" || nativeSizes[path] !== undefined) return
+  function requestNativeSizes(paths) {
+    if (!paths || !paths.length) return
     if (!probeAvailable) {
-      recordNativeSize(path, 0, 0)
+      var fallback = ({})
+      for (var i = 0; i < paths.length; i++) {
+        var fp = String(paths[i] || "")
+        if (!fp || fp.charAt(0) !== "/" || nativeSizes[fp] !== undefined) continue
+        fallback[fp] = { width: 0, height: 0 }
+      }
+      recordNativeSizes(fallback)
       return
     }
-    if (sizeQueue.indexOf(path) !== -1) return
-    sizeQueue = sizeQueue.concat([path])
+    var added = []
+    for (var j = 0; j < paths.length; j++) {
+      var p = String(paths[j] || "")
+      if (!p || p.charAt(0) !== "/" || nativeSizes[p] !== undefined) continue
+      if (sizeQueue.indexOf(p) !== -1 || added.indexOf(p) !== -1) continue
+      added.push(p)
+    }
+    if (!added.length) return
+    sizeQueue = sizeQueue.concat(added)
     probeNextSize()
   }
 
-  function requestNativeSizesForMap(map) {
-    if (!map) return
-    for (var k in map) requestNativeSize(map[k])
+  function requestNativeSize(path) {
+    requestNativeSizes([path])
+  }
+
+  function collectMapPaths(maps) {
+    var out = []
+    for (var m = 0; m < maps.length; m++) {
+      var map = maps[m]
+      if (!map) continue
+      for (var k in map) if (map[k]) out.push(map[k])
+    }
+    return out
+  }
+
+  function preProbeNextPicks() {
+    if (!hasFolder() || !poolLoaded) return
+    var picks = nextPicks()
+    var paths = collectMapPaths([picks])
+    if (paths.length) requestNativeSizes(paths)
   }
 
   function probeNextSize() {
@@ -800,34 +875,53 @@ Item {
     if (!probeAvailable) {
       var pending = sizeQueue.slice()
       sizeQueue = []
-      var known = ({})
-      for (var k in nativeSizes) known[k] = nativeSizes[k]
+      var fallback = ({})
       for (var i = 0; i < pending.length; i++) {
-        if (known[pending[i]] === undefined) known[pending[i]] = { width: 0, height: 0 }
+        if (nativeSizes[pending[i]] === undefined) fallback[pending[i]] = { width: 0, height: 0 }
       }
-      nativeSizes = known
+      recordNativeSizes(fallback)
       return
     }
+    var batch = sizeQueue.slice(0, 16)
     probeSeq += 1
     sizeProbe.seq = probeSeq
-    sizeProbe.path = sizeQueue[0]
+    sizeProbe.batch = batch
     sizeProbe.exited = false
     sizeProbe.exitCode = -1
     sizeProbe.streamDone = false
     sizeProbe.output = ""
-    sizeProbe.command = ["magick", "identify", "-ping", "-format", "%w %h", "--", sizeProbe.path]
+    sizeProbe.command = ["magick", "identify", "-ping", "-format", "%[scene] %w %h %i\n", "--"].concat(batch)
     sizeProbe.running = true
   }
 
   function finishSizeProbe() {
     if (!sizeProbe.exited || !sizeProbe.streamDone) return
-    var path = sizeProbe.path
-    var parts = String(sizeProbe.output || "").trim().split(/\s+/)
-    var width = sizeProbe.exitCode === 0 ? parseInt(parts[0], 10) : 0
-    var height = sizeProbe.exitCode === 0 ? parseInt(parts[1], 10) : 0
-    if (path) recordNativeSize(path, width > 0 ? width : 0, height > 0 ? height : 0)
-    sizeQueue = sizeQueue.filter(function(queued) { return queued !== path })
-    sizeProbe.path = ""
+    var batch = sizeProbe.batch || []
+    var done = ({})
+
+    if (!probeAvailable) {
+      var fallback = ({})
+      for (var i = 0; i < batch.length; i++) {
+        fallback[batch[i]] = { width: 0, height: 0 }
+        done[batch[i]] = true
+      }
+      recordNativeSizes(fallback)
+    } else {
+      var parsed = parseIdentifyBatch(sizeProbe.output, batch)
+      var updates = ({})
+      for (var p in parsed.resolved) {
+        updates[p] = parsed.resolved[p]
+        done[p] = true
+      }
+      if (parsed.failedPath) {
+        updates[parsed.failedPath] = { width: 0, height: 0 }
+        done[parsed.failedPath] = true
+      }
+      recordNativeSizes(updates)
+    }
+
+    sizeQueue = sizeQueue.filter(function(queued) { return !done[queued] })
+    sizeProbe.batch = []
     probeNextSize()
   }
 
@@ -837,11 +931,13 @@ Item {
       if (p && nativeSizes[p] !== undefined) kept[p] = nativeSizes[p]
     }
     var maps = [displayedMap, incomingMap, oldMap]
+    if (hasFolder()) maps.push(nextPicks())
     for (var m = 0; m < maps.length; m++) {
       for (var k in maps[m]) keepPath(maps[m][k])
     }
     for (var i = 0; i < sizeQueue.length; i++) keepPath(sizeQueue[i])
-    if (sizeProbe.path) keepPath(sizeProbe.path)
+    var activeBatch = sizeProbe.batch || []
+    for (var j = 0; j < activeBatch.length; j++) keepPath(activeBatch[j])
     nativeSizes = kept
   }
 
@@ -906,11 +1002,9 @@ Item {
   }
 
   function beginTransition(nextDisplayed, nextIncoming, nextOld, instant) {
-    // Probe incoming paths first since they gate the reveal, then any
-    // outgoing/displayed paths so instant transitions never stall.
-    requestNativeSizesForMap(nextIncoming)
-    requestNativeSizesForMap(nextOld)
-    requestNativeSizesForMap(nextDisplayed)
+    // Batch-probe incoming paths first (since they gate the reveal) alongside
+    // any outgoing/displayed paths in a single magick invocation.
+    requestNativeSizes(collectMapPaths([nextIncoming, nextOld, nextDisplayed]))
 
     failedBackground = ""
     revealStartedVersion = -1
@@ -1070,6 +1164,7 @@ Item {
     oldMap = ({})
     finishingTransition = false
     pruneNativeSizes()
+    preProbeNextPicks()
   }
 
   // --------------------------------------------------------------- actions
@@ -1088,7 +1183,7 @@ Item {
   Process {
     id: sizeProbe
     property int seq: 0
-    property string path: ""
+    property var batch: []
     property bool exited: false
     property int exitCode: -1
     property bool streamDone: false
@@ -1107,7 +1202,7 @@ Item {
       root.finishSizeProbe()
     }
     onRunningChanged: {
-      if (!running && !exited && path !== "") {
+      if (!running && !exited && batch.length > 0) {
         var failedSeq = seq
         Qt.callLater(function() {
           if (sizeProbe.seq !== failedSeq || sizeProbe.exited || sizeProbe.running) return

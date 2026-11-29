@@ -189,3 +189,49 @@ test('Background.qml eliminates redundant folder-shuffle decodes', () => {
   );
 });
 
+const parseIdentifyBatch = qmlFunction(bgSource, 'parseIdentifyBatch');
+
+test('parseIdentifyBatch records scene 0 only and handles spaces in paths', () => {
+  const batch = ['/wallpapers/anim.gif', '/wallpapers/my folder/photo 1.png'];
+  const output = [
+    '0 1920 1080 /wallpapers/anim.gif',
+    '1 400 300 /wallpapers/anim.gif',
+    '2 400 300 /wallpapers/anim.gif',
+    '0 2560 1440 /wallpapers/my folder/photo 1.png',
+  ].join('\n');
+  const parsed = plain(parseIdentifyBatch(output, batch));
+  assert.deepEqual(parsed.resolved, {
+    '/wallpapers/anim.gif': { width: 1920, height: 1080 },
+    '/wallpapers/my folder/photo 1.png': { width: 2560, height: 1440 },
+  });
+  assert.equal(parsed.failedPath, '');
+  assert.deepEqual(parsed.remaining, []);
+});
+
+test('parseIdentifyBatch keeps valid paths before a failure and marks only the first unparsed path', () => {
+  const batch = ['/ok1.png', '/corrupt:file.png', '/ok2.png', '/ok3.png'];
+  const output = '0 3840 2160 /ok1.png\n';
+  const parsed = plain(parseIdentifyBatch(output, batch));
+  assert.deepEqual(parsed.resolved, {
+    '/ok1.png': { width: 3840, height: 2160 },
+  });
+  assert.equal(parsed.failedPath, '/corrupt:file.png');
+  assert.deepEqual(parsed.remaining, ['/ok2.png', '/ok3.png']);
+});
+
+test('Background.qml batches magick identify probes and pre-probes nextPicks after settle', () => {
+  assert.ok(
+    /"magick",\s*"identify",\s*"-ping",\s*"-format",\s*"%\[scene\] %w %h %i\\n",\s*"--"/.test(bgSource),
+    'sizeProbe runs batched magick identify -ping with scene-tagged format',
+  );
+  assert.ok(
+    /function maybeFinishTransition\(\)[\s\S]*?pruneNativeSizes\(\)[\s\S]*?preProbeNextPicks\(\)/.test(bgSource),
+    'nextPicks are pre-probed after reveal teardown settles',
+  );
+  assert.ok(
+    /function pruneNativeSizes\(\)[\s\S]*?nextPicks\(\)/.test(bgSource),
+    'pruneNativeSizes retains pre-probed nextPicks entries',
+  );
+});
+
+
