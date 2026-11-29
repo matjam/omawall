@@ -234,4 +234,50 @@ test('Background.qml batches magick identify probes and pre-probes nextPicks aft
   );
 });
 
+const shellSettingsSource = readFileSync(new URL('../ShellSettings.qml', import.meta.url), 'utf8');
+const poolConfigKeyFor = qmlFunction(bgSource, 'poolConfigKeyFor');
+
+test('poolConfigKeyFor is order-independent and ignores monitor count for shared folders', () => {
+  const keyA = JSON.stringify(['/wallpapers/land', true]);
+  const keyB = JSON.stringify(['/wallpapers/port', true]);
+  assert.equal(poolConfigKeyFor([keyA, keyB]), poolConfigKeyFor([keyB, keyA]));
+  assert.equal(poolConfigKeyFor([keyA]), poolConfigKeyFor([keyA]));
+  assert.notEqual(
+    poolConfigKeyFor([JSON.stringify(['/wallpapers', true])]),
+    poolConfigKeyFor([JSON.stringify(['/wallpapers', false])]),
+  );
+});
+
+test('Background.qml separates pool rescans from selection/scaling edits and deduplicates ShellSettings', () => {
+  assert.ok(
+    /function handleConfigChange\(\)[\s\S]*?poolChanged[\s\S]*?applySelectionChange\(\)/.test(bgSource),
+    'configReload dispatches pool rescans separately from selection changes',
+  );
+  assert.ok(
+    /function computeSelectionConfigKey\(\)[\s\S]*?c\.mode,\s*c\.pinned/.test(bgSource)
+      && !/function computeSelectionConfigKey\(\)[\s\S]*?c\.scaling/.test(bgSource),
+    'scaling changes are excluded from selection/pool reload keys',
+  );
+  assert.ok(
+    /function handleScreensChanged\(\)[\s\S]*?preserveDisplayedAfterScan/.test(bgSource),
+    'monitor hotplug scans only missing folders and preserves existing displays',
+  );
+  assert.ok(
+    /function usablePoolCount\(\)/.test(bgSource)
+      && /poolSize:\s*root\.usablePoolCount\(\)/.test(bgSource)
+      && /if \(usablePoolCount\(\) === 0\) return/.test(bgSource),
+    'status IPC and replaceBadImage use allocation-free usablePoolCount()',
+  );
+  assert.ok(
+    /queue\.slice\(take\)/.test(bgSource) && !/queue\.shift\(\)/.test(bgSource),
+    'dealNext uses chunk slicing instead of per-item array shift()',
+  );
+  assert.ok(
+    /property string _settingsJson:\s*"\{\}"/.test(shellSettingsSource)
+      && /if \(nextJson !== _settingsJson\)/.test(shellSettingsSource),
+    'ShellSettings deduplicates unchanged plugin settings writes',
+  );
+});
+
+
 

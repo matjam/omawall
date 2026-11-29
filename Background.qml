@@ -70,6 +70,28 @@ Item {
   // serialised form can, which is the difference between a rescan when the
   // folder is edited and a rescan every time anything anywhere is edited.
   readonly property string displayConfigKey: JSON.stringify(displayConfig)
+  readonly property bool legacyRecursive: setting("recursive", true) === true
+  property string appliedPoolKey: ""
+  property string appliedSelectionKey: ""
+  property bool preserveDisplayedAfterScan: false
+
+  function poolConfigKeyFor(keys) {
+    return JSON.stringify((keys || []).slice().sort())
+  }
+
+  function computePoolConfigKey() {
+    return poolConfigKeyFor(distinctPoolKeys())
+  }
+
+  function computeSelectionConfigKey() {
+    var names = screenNames().slice().sort()
+    var parts = []
+    for (var i = 0; i < names.length; i++) {
+      var c = configFor(names[i])
+      parts.push([names[i], c.mode, c.pinned, c.folder !== ""])
+    }
+    return JSON.stringify(parts)
+  }
 
   readonly property var defaultDisplayConfig: ({
     folder: "", recursive: true, mode: "shuffle", pinned: "", scaling: "zoom"
@@ -314,20 +336,23 @@ Item {
     return poolFor(key).filter(function(p) { return !bad[p] })
   }
 
-  // Every usable image across every pool, for the status readout. Deduped:
-  // shared folders would otherwise be counted once per display using them.
-  function usablePool() {
+  // Count every usable image across every pool without building an
+  // intermediate array, for status IPC and bad-image checks. Deduped: shared
+  // folders would otherwise be counted once per display using them.
+  function usablePoolCount() {
+    var bad = badImages
     var seen = ({})
-    var out = []
+    var count = 0
     for (var key in pools) {
-      var list = usablePoolFor(key)
+      var list = pools[key] || []
       for (var i = 0; i < list.length; i++) {
-        if (seen[list[i]]) continue
-        seen[list[i]] = true
-        out.push(list[i])
+        var p = list[i]
+        if (bad[p] || seen[p]) continue
+        seen[p] = true
+        count += 1
       }
     }
-    return out
+    return count
   }
 
   // Scans run one at a time through a single Process rather than one Process
@@ -341,6 +366,7 @@ Item {
     // has since been repaired or replaced. The cost of being wrong is one
     // failed decode, after which it is skipped again.
     badImages = ({})
+    preserveDisplayedAfterScan = false
     if (scanProc.running) scanProc.running = false
     pools = ({})
     dealQueues = ({})
@@ -354,7 +380,11 @@ Item {
     if (scanProc.running) return
     if (!scanQueue.length) {
       poolLoaded = true
-      if (hasFolder()) shuffle(displayedIsEmpty())
+      var preserve = preserveDisplayedAfterScan
+      preserveDisplayedAfterScan = false
+      if (!hasFolder()) return
+      if (preserve) applySelectionChange()
+      else shuffle(displayedIsEmpty())
       return
     }
     var key = scanQueue[0]
@@ -465,9 +495,9 @@ Item {
         queue = dealQueues[key] || []
         if (!queue.length) break
       }
-      queue = queue.slice()
-      out.push(String(queue.shift()))
-      setQueue(key, queue)
+      var take = Math.min(count - out.length, queue.length)
+      for (var i = 0; i < take; i++) out.push(String(queue[i]))
+      setQueue(key, queue.slice(take))
     }
     return out
   }
@@ -629,8 +659,7 @@ Item {
   // image was never visible.
   function replaceBadImage(path) {
     if (!hasFolder()) return
-    var usable = usablePool()
-    if (!usable.length) return
+    if (usablePoolCount() === 0) return
 
     var names = screenNames()
     var picks = ({})
@@ -1315,7 +1344,7 @@ Item {
         recursive: configFor(root.primaryScreenName()).recursive,
         perDisplay: root.perDisplay,
         intervalSec: root.intervalSec,
-        poolSize: root.usablePool().length,
+        poolSize: root.usablePoolCount(),
         skipped: Object.keys(root.badImages).length,
         queued: (root.dealQueues[root.poolKeyFor(root.primaryScreenName())] || []).length,
         screens: root.displayedMap,
@@ -1385,35 +1414,159 @@ Item {
     }
   }
 
-  // Anything that changes which images belong in which pool. Debounced into
-  // one rebuild: editing a folder field emits a change per keystroke, and a
-  // single panel action can write several keys in a row.
+  // Coalesce config writes through one debounce timer so scaling edits do not
+  // rescan or reshuffle, mode/pinned edits apply without rescanning folders,
+  // and only folder/recursive changes rebuild pools.
   onDisplayConfigKeyChanged: configReload.restart()
   onPerDisplayConfigChanged: configReload.restart()
   onFolderChanged: configReload.restart()
+  onLegacyRecursiveChanged: configReload.restart()
   onPerDisplayChanged: if (hasFolder()) shuffle(false)
+
+  function handleConfigChange() {
+    var nextPoolKey = computePoolConfigKey()
+    var nextSelKey = computeSelectionConfigKey()
+    var poolChanged = nextPoolKey !== appliedPoolKey
+    var selChanged = nextSelKey !== appliedSelectionKey
+    appliedPoolKey = nextPoolKey
+    appliedSelectionKey = nextSelKey
+
+    if (!hasFolder()) {
+      if (poolChanged || selChanged || poolLoaded) {
+        poolLoaded = false
+        pools = ({})
+        dealQueues = ({})
+        refreshBackground()
+      }
+      return
+    }
+
+    if (poolChanged || (!poolLoaded && distinctPoolKeys().length > 0)) {
+      rescan()
+      return
+    }
+
+    if (selChanged) {
+      applySelectionChange()
+    }
+  }
+
+  function applySelectionChange() {
+    if (!hasFolder()) { refreshBackground(); return }
+    var names = screenNames()
+    if (!names.length) return
+
+    var picks = ({})
+    var avoid = []
+    for (var a = 0; a < names.length; a++) {
+      var showing = String(displayedMap[names[a]] || "")
+      if (showing && avoid.indexOf(showing) === -1) avoid.push(showing)
+    }
+
+    var needDealGroups = ({})
+    var needDealOrder = []
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i]
+      var cfg = configFor(n)
+      var cur = String(displayedMap[n] || "")
+      if (cfg.mode === "single") {
+        if (cfg.pinned !== "") picks[n] = cfg.pinned
+        else if (cur !== "") picks[n] = cur
+        continue
+      }
+      var key = poolKeyFor(n)
+      if (key === "") continue
+      if (cur !== "" && poolFor(key).indexOf(cur) !== -1) {
+        picks[n] = cur
+        continue
+      }
+      if (!needDealGroups[key]) { needDealGroups[key] = []; needDealOrder.push(key) }
+      needDealGroups[key].push(n)
+    }
+
+    for (var g = 0; g < needDealOrder.length; g++) {
+      var poolKey = needDealOrder[g]
+      var members = needDealGroups[poolKey]
+      if (!usablePoolFor(poolKey).length) continue
+      if (!perDisplay) {
+        var one = dealNext(poolKey, 1, avoid)[0] || ""
+        if (!one) continue
+        for (var m = 0; m < members.length; m++) picks[members[m]] = one
+        continue
+      }
+      var dealt = dealNext(poolKey, members.length, avoid)
+      if (!dealt.length) continue
+      for (var d = 0; d < members.length; d++) picks[members[d]] = dealt[d % dealt.length]
+    }
+
+    if (!perDisplay) {
+      var sharedPick = ({})
+      for (var s = 0; s < names.length; s++) {
+        var sn = names[s]
+        var sc = configFor(sn)
+        if (sc.mode !== "shuffle") continue
+        var sk = poolKeyFor(sn)
+        if (sk === "") continue
+        if (sharedPick[sk] === undefined && picks[sn]) sharedPick[sk] = picks[sn]
+        else if (sharedPick[sk]) picks[sn] = sharedPick[sk]
+      }
+    }
+
+    var hasAny = false
+    for (var k in picks) { hasAny = true; break }
+    if (!hasAny) return
+
+    applyPerScreen(picks, displayedIsEmpty())
+    syncCurrentLink(picks)
+    topUpQueues(picks)
+    if (!hasIncoming()) preProbeNextPicks()
+    if (autoTheme) requestTheme(primaryPick(picks))
+  }
+
+  function handleScreensChanged() {
+    if (!hasFolder()) { refreshBackground(); return }
+    appliedPoolKey = computePoolConfigKey()
+    appliedSelectionKey = computeSelectionConfigKey()
+
+    var missing = []
+    var keys = distinctPoolKeys()
+    for (var i = 0; i < keys.length; i++) {
+      if (pools[keys[i]] === undefined && scanQueue.indexOf(keys[i]) === -1 && scanningKey !== keys[i]) {
+        missing.push(keys[i])
+      }
+    }
+    if (missing.length) {
+      preserveDisplayedAfterScan = !displayedIsEmpty()
+      scanQueue = scanQueue.concat(missing)
+      drainScans()
+      return
+    }
+    if (!poolLoaded && keys.length > 0) {
+      rescan()
+      return
+    }
+    applySelectionChange()
+  }
 
   Timer {
     id: configReload
     interval: 250
     repeat: false
-    onTriggered: {
-      root.poolLoaded = false
-      if (root.hasFolder()) root.rescan()
-      else root.refreshBackground()
-    }
+    onTriggered: root.handleConfigChange()
   }
 
   Connections {
     target: Quickshell
-    // A newly-plugged display has no pick yet; deal it one.
+    // A newly-plugged display has no pick yet; scan only missing folders and
+    // deal only for the new display without reshuffling existing ones.
     function onScreensChanged() {
-      if (root.hasFolder()) root.shuffle(true)
-      else root.refreshBackground()
+      root.handleScreensChanged()
     }
   }
 
   Component.onCompleted: {
+    appliedPoolKey = computePoolConfigKey()
+    appliedSelectionKey = computeSelectionConfigKey()
     if (hasFolder()) rescan()
     else refreshBackground()
   }
