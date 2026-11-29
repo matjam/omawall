@@ -31,6 +31,7 @@ Item {
   readonly property string home: Quickshell.env("HOME")
   readonly property string stateHome: home + "/.local/state"
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
+  readonly property string currentThemeBackgrounds: stateHome + "/omarchy/current/theme/backgrounds"
 
   // ------------------------------------------------------------- settings
 
@@ -136,6 +137,30 @@ Item {
     return boxH
   }
 
+  // Resolve the decode bounding box (in physical pixels) for a wallpaper.
+  // Returns { width: 0, height: 0 } when decoding should remain unconstrained
+  // (actual mode, already display-sized or smaller images, or probe failure in
+  // Stretch-based modes where a screen-sized box would distort aspect).
+  function decodeSizeFor(scaling, natW, natH, physW, physH) {
+    if (physW <= 0 || physH <= 0) return { width: 0, height: 0 }
+    if (scaling === "actual") return { width: 0, height: 0 }
+    if (natW <= 0 || natH <= 0) {
+      return scaling === "zoom" ? { width: physW, height: physH } : { width: 0, height: 0 }
+    }
+    if (scaling === "fitHeight") {
+      if (natH <= physH) return { width: 0, height: 0 }
+      return { width: Math.max(1, Math.round(natW * physH / natH)), height: physH }
+    }
+    if (scaling === "fitWidth") {
+      if (natW <= physW) return { width: 0, height: 0 }
+      return { width: physW, height: Math.max(1, Math.round(natH * physW / natW)) }
+    }
+    // zoom (PreserveAspectCrop): only cap when the image exceeds the screen on
+    // both axes; otherwise Qt would scale up or round fractional DPR.
+    if (natW <= physW || natH <= physH) return { width: 0, height: 0 }
+    return { width: physW, height: physH }
+  }
+
   function distinctPoolKeys() {
     var names = screenNames()
     var seen = ({})
@@ -221,6 +246,16 @@ Item {
   // Global-mode bookkeeping, kept so the stock symlink/theme paths behave
   // identically to upstream.
   property string currentBackground: ""
+  property string failedBackground: ""
+  property int recoverVersion: -1
+
+  // Native pixel size per wallpaper path, read from the file header before the
+  // image loads so oversized wallpapers decode at display size without
+  // upscaling smaller images.
+  property var nativeSizes: ({})
+  property var sizeQueue: []
+  property bool probeAvailable: true
+  property int probeSeq: 0
 
   property bool finishingTransition: false
   property int backgroundVersion: 0
@@ -229,17 +264,6 @@ Item {
   property string pendingColorsRaw: ""
   property string pendingShellRaw: ""
   property real revealProgress: 1
-
-  // Screen names whose base Image has finished loading the post-transition
-  // picture. The incoming layer is only torn down once every screen is done,
-  // otherwise a fast display drops back to the old image while a slow one is
-  // still decoding.
-  property var baseReady: ({})
-
-  // Screen names whose *incoming* image has decoded, plus the gate that lets
-  // every screen's incoming layer become visible at the same moment.
-  property var incomingReady: ({})
-  property bool revealArmed: false
 
   function imageUrl(path) {
     return Util.fileUrl(path)
@@ -747,21 +771,125 @@ Item {
 
   // --------------------------------------------------------- transitioning
 
+  function recordNativeSize(path, width, height) {
+    var known = ({})
+    for (var k in nativeSizes) known[k] = nativeSizes[k]
+    known[path] = { width: width > 0 ? width : 0, height: height > 0 ? height : 0 }
+    nativeSizes = known
+  }
+
+  function requestNativeSize(path) {
+    path = String(path || "")
+    if (!path || path.charAt(0) !== "/" || nativeSizes[path] !== undefined) return
+    if (!probeAvailable) {
+      recordNativeSize(path, 0, 0)
+      return
+    }
+    if (sizeQueue.indexOf(path) !== -1) return
+    sizeQueue = sizeQueue.concat([path])
+    probeNextSize()
+  }
+
+  function requestNativeSizesForMap(map) {
+    if (!map) return
+    for (var k in map) requestNativeSize(map[k])
+  }
+
+  function probeNextSize() {
+    if (sizeProbe.running || sizeQueue.length === 0) return
+    if (!probeAvailable) {
+      var pending = sizeQueue.slice()
+      sizeQueue = []
+      var known = ({})
+      for (var k in nativeSizes) known[k] = nativeSizes[k]
+      for (var i = 0; i < pending.length; i++) {
+        if (known[pending[i]] === undefined) known[pending[i]] = { width: 0, height: 0 }
+      }
+      nativeSizes = known
+      return
+    }
+    probeSeq += 1
+    sizeProbe.seq = probeSeq
+    sizeProbe.path = sizeQueue[0]
+    sizeProbe.exited = false
+    sizeProbe.exitCode = -1
+    sizeProbe.streamDone = false
+    sizeProbe.output = ""
+    sizeProbe.command = ["magick", "identify", "-ping", "-format", "%w %h", "--", sizeProbe.path]
+    sizeProbe.running = true
+  }
+
+  function finishSizeProbe() {
+    if (!sizeProbe.exited || !sizeProbe.streamDone) return
+    var path = sizeProbe.path
+    var parts = String(sizeProbe.output || "").trim().split(/\s+/)
+    var width = sizeProbe.exitCode === 0 ? parseInt(parts[0], 10) : 0
+    var height = sizeProbe.exitCode === 0 ? parseInt(parts[1], 10) : 0
+    if (path) recordNativeSize(path, width > 0 ? width : 0, height > 0 ? height : 0)
+    sizeQueue = sizeQueue.filter(function(queued) { return queued !== path })
+    sizeProbe.path = ""
+    probeNextSize()
+  }
+
+  function pruneNativeSizes() {
+    var kept = ({})
+    var keepPath = function(p) {
+      if (p && nativeSizes[p] !== undefined) kept[p] = nativeSizes[p]
+    }
+    var maps = [displayedMap, incomingMap, oldMap]
+    for (var m = 0; m < maps.length; m++) {
+      for (var k in maps[m]) keepPath(maps[m][k])
+    }
+    for (var i = 0; i < sizeQueue.length; i++) keepPath(sizeQueue[i])
+    if (sizeProbe.path) keepPath(sizeProbe.path)
+    nativeSizes = kept
+  }
+
+  // Stock-mode recovery: a dangling symlink or deleted theme image resolves
+  // back through the background link or the current theme's backgrounds dir.
+  function recoverBackground(failedPath) {
+    if (hasFolder()) return
+    if (!failedPath || failedPath !== currentBackground) return
+    failedBackground = failedPath
+    if (recoverProc.running) return
+    recoverVersion = backgroundVersion
+    recoverProc.running = true
+  }
+
+  function finishRecovery(path) {
+    if (hasFolder()) return
+    path = String(path || "").trim()
+    var failedPath = failedBackground
+    failedBackground = ""
+    if (recoverVersion !== backgroundVersion) {
+      recoverBackground(failedPath)
+      return
+    }
+    if (!path || path === failedPath) return
+    applyGlobal("", path, path, true, true)
+  }
+
   function beginTransition(nextDisplayed, nextIncoming, nextOld, instant) {
-    backgroundVersion += 1
+    // Probe incoming paths first since they gate the reveal, then any
+    // outgoing/displayed paths so instant transitions never stall.
+    requestNativeSizesForMap(nextIncoming)
+    requestNativeSizesForMap(nextOld)
+    requestNativeSizesForMap(nextDisplayed)
+
+    failedBackground = ""
     revealStartedVersion = -1
-    baseReady = ({})
-    incomingReady = ({})
-    revealArmed = false
     revealAnimation.stop()
     revealArmTimeout.stop()
     finishingTransition = false
+    for (var panel of backgrounds.instances) panel.maskReady = false
 
     if (instant) {
       displayedMap = nextIncoming
       incomingMap = ({})
       oldMap = ({})
       revealProgress = 1
+      backgroundVersion += 1
+      pruneNativeSizes()
       return
     }
 
@@ -769,6 +897,7 @@ Item {
     oldMap = nextOld
     incomingMap = nextIncoming
     revealProgress = 0
+    backgroundVersion += 1
     revealArmTimeout.restart()
   }
 
@@ -792,6 +921,7 @@ Item {
     fromPath = String(fromPath || "").trim()
     if (!path || (!force && finalPath === currentBackground)) return
     currentBackground = finalPath
+    if (finalPath !== path) requestNativeSize(finalPath)
 
     var names = screenNames()
     var nextIncoming = ({})
@@ -850,59 +980,62 @@ Item {
     if (revealProgress >= 1) applyPendingTheme()
   }
 
-  // One shared revealProgress drives every screen, so the wipe may only start
-  // once all of them have decoded their incoming image. Arming on the first
-  // screen instead leaves the slower one hidden for the whole animation (its
-  // layer is gated on revealArmed) and popping in at the end — a wipe on one
-  // monitor and a hard cut on the other.
-  function noteIncomingReady(name) {
-    if (incomingReady[name]) return
-    var next = ({})
-    for (var k in incomingReady) next[k] = incomingReady[k]
-    next[name] = true
-    incomingReady = next
-    armRevealIfReady()
+  function hasIncoming() {
+    for (var k in incomingMap) if (incomingMap[k]) return true
+    return false
   }
 
-  function armRevealIfReady() {
-    if (revealStartedVersion === backgroundVersion) return
-    var names = screenNames()
-    if (!names.length) return
-    for (var i = 0; i < names.length; i++) if (!incomingReady[names[i]]) return
-    armReveal()
+  // Every screen slides together, so the reveal waits until each one has
+  // decoded its incoming frame. A screen that cannot decode in time, or at
+  // all, does not hold the others past the grace timeout; it joins the running
+  // reveal once its frame is ready.
+  function startReveal(panel) {
+    if (!hasIncoming()) return
+    if (revealStartedVersion === backgroundVersion) {
+      panel.maskReady = true
+      return
+    }
+    for (var other of backgrounds.instances) {
+      if (other.incPath !== "" && !other.incomingReady()) {
+        revealArmTimeout.start()
+        return
+      }
+    }
+    beginReveal()
   }
 
-  function armReveal() {
-    if (revealStartedVersion === backgroundVersion) return
-    revealStartedVersion = backgroundVersion
+  function beginReveal() {
+    if (!hasIncoming() || revealStartedVersion === backgroundVersion) return
     revealArmTimeout.stop()
-    revealArmed = true
+    revealStartedVersion = backgroundVersion
+    for (var panel of backgrounds.instances) {
+      if (panel.incomingReady()) panel.maskReady = true
+    }
     applyPendingTheme()
     revealAnimation.restart()
   }
 
   // A screen whose image fails to decode would otherwise hold the reveal
-  // forever, leaving the old wallpaper up. Arm anyway after a grace period.
+  // forever, leaving the old wallpaper up. Start anyway after a grace period.
   Timer {
     id: revealArmTimeout
     interval: 1500
     repeat: false
-    onTriggered: root.armReveal()
+    onTriggered: root.beginReveal()
   }
 
-  function noteBaseReady(name) {
+  // The incoming layer stays over base until base has drawn the new wallpaper
+  // on every screen for two rendered frames, preventing a 1-frame flash while
+  // still tearing down cleanly on cache hits and unchanged/pinned displays.
+  function maybeFinishTransition() {
     if (!finishingTransition) return
-    if (baseReady[name]) return
-    var next = ({})
-    for (var k in baseReady) next[k] = baseReady[k]
-    next[name] = true
-    baseReady = next
-
-    var names = screenNames()
-    for (var i = 0; i < names.length; i++) if (!next[names[i]]) return
+    for (var panel of backgrounds.instances) {
+      if (!panel.baseReady) return
+    }
     incomingMap = ({})
     oldMap = ({})
     finishingTransition = false
+    pruneNativeSizes()
   }
 
   // --------------------------------------------------------------- actions
@@ -916,6 +1049,42 @@ Item {
 
   function openThemeSwitcher() {
     if (!themeSwitchProc.running) themeSwitchProc.running = true
+  }
+
+  Process {
+    id: sizeProbe
+    property int seq: 0
+    property string path: ""
+    property bool exited: false
+    property int exitCode: -1
+    property bool streamDone: false
+    property string output: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        sizeProbe.output = String(text || "")
+        sizeProbe.streamDone = true
+        root.finishSizeProbe()
+      }
+    }
+    onExited: function(code) {
+      sizeProbe.exited = true
+      sizeProbe.exitCode = code
+      root.finishSizeProbe()
+    }
+    onRunningChanged: {
+      if (!running && !exited && path !== "") {
+        var failedSeq = seq
+        Qt.callLater(function() {
+          if (sizeProbe.seq !== failedSeq || sizeProbe.exited || sizeProbe.running) return
+          root.probeAvailable = false
+          sizeProbe.exited = true
+          sizeProbe.streamDone = true
+          sizeProbe.exitCode = -1
+          root.finishSizeProbe()
+        })
+      }
+    }
   }
 
   Process {
@@ -938,6 +1107,21 @@ Item {
         if (root.hasFolder()) return
         root.applyGlobal("", String(text || "").trim(), String(text || "").trim(), false, false)
       }
+    }
+  }
+
+  // The link's target when it exists, or else the theme's first background,
+  // so a link left dangling in stock mode still finds a wallpaper.
+  Process {
+    id: recoverProc
+    command: [
+      "bash", "-c",
+      'target=$(readlink -f "$1"); if [[ -e $target ]]; then echo "$target"; else ' +
+      'find "$2" -maxdepth 1 -type f \\( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" \\) | sort | head -n 1; fi',
+      "resolve", root.currentBackgroundLink, root.currentThemeBackgrounds
+    ]
+    stdout: StdioCollector {
+      onStreamFinished: root.finishRecovery(text)
     }
   }
 
@@ -1054,8 +1238,8 @@ Item {
     property: "revealProgress"
     from: 0
     to: 1
-    duration: 420
-    easing.type: Easing.InOutCubic
+    duration: Style.duration ? Style.duration(420) : 420
+    easing.type: Easing.OutCubic
     onFinished: {
       var names = root.screenNames()
       var next = ({})
@@ -1064,9 +1248,11 @@ Item {
         next[n] = root.incomingMap[n] || root.displayedMap[n] || ""
       }
       root.displayedMap = next
-      root.baseReady = ({})
       root.finishingTransition = true
       root.revealProgress = 1
+      // A base already holding the new background (pinned display or cache hit)
+      // stays ready, so no change of baseReady would end the transition.
+      Qt.callLater(root.maybeFinishTransition)
     }
   }
 
@@ -1104,6 +1290,7 @@ Item {
   }
 
   Variants {
+    id: backgrounds
     model: Quickshell.screens
 
     PanelWindow {
@@ -1133,14 +1320,57 @@ Item {
       // leaving a black desktop until omarchy-shell is restarted.
       updatesEnabled: true
 
-      // Report readiness unconditionally — not gated on revealProgress, which
-      // is what previously starved the second monitor of its reveal.
-      function reportIncomingReady() {
-        if (!panel.incPath) return
-        if (incomingFrame.status !== Image.Ready) return
+      property bool maskReady: false
+      // A function, not a binding: onStatusChanged can run before a binding
+      // on the same status has caught up.
+      function incomingReady() {
+        return panel.incPath !== "" && incomingFrame.status === Image.Ready
+      }
+
+      property int readyFrames: 0
+      readonly property bool baseReady: dispPath === ""
+        || (base.status === Image.Ready && readyFrames >= 2)
+        || base.status === Image.Error
+
+      onBaseReadyChanged: root.maybeFinishTransition()
+
+      FrameAnimation {
+        running: base.status === Image.Ready && panel.readyFrames < 2
+        onTriggered: panel.readyFrames += 1
+      }
+
+      // Wait for the window's physical size and the wallpaper's native header
+      // size before decoding so oversized wallpapers decode at display size
+      // without ever upscaling smaller images.
+      readonly property bool sized: width > 0 && height > 0
+      readonly property real dpr: (screen && screen.devicePixelRatio > 0) ? screen.devicePixelRatio : 1
+      readonly property int decodeWidth: sized ? Math.ceil(width * dpr) : 0
+      readonly property int decodeHeight: sized ? Math.ceil(height * dpr) : 0
+
+      function sizeReady(path) {
+        if (!sized || !path) return false
+        if (String(path).charAt(0) !== "/") return true
+        return root.nativeSizes[path] !== undefined
+      }
+
+      function decodeSize(path) {
+        if (!sized || !path) return Qt.size(0, 0)
+        var info = root.nativeSizes[path]
+        var sz = root.decodeSizeFor(
+          panel.scaling,
+          info ? info.width : 0,
+          info ? info.height : 0,
+          decodeWidth,
+          decodeHeight
+        )
+        return Qt.size(sz.width, sz.height)
+      }
+
+      function maybeStartReveal() {
+        if (!incomingReady() || root.revealProgress >= 1 || maskReady) return
         Qt.callLater(function() {
-          if (!panel.incPath || incomingFrame.status !== Image.Ready) return
-          root.noteIncomingReady(panel.screenKey)
+          if (!incomingReady() || root.revealProgress >= 1 || maskReady) return
+          root.startReveal(panel)
         })
       }
 
@@ -1158,15 +1388,19 @@ Item {
         anchors.centerIn: parent
         width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
         height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-        source: root.imageUrl(panel.dispPath)
+        source: panel.sizeReady(panel.dispPath) ? root.imageUrl(panel.dispPath) : ""
+        sourceSize: panel.decodeSize(panel.dispPath)
         fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
         asynchronous: true
         cache: true
         smooth: true
-        mipmap: true
+        onSourceChanged: panel.readyFrames = 0
         onStatusChanged: {
-          if (status === Image.Ready) root.noteBaseReady(panel.screenKey)
-          else if (status === Image.Error) root.noteBadImage(panel.dispPath)
+          panel.readyFrames = 0
+          if (status === Image.Error) {
+            if (root.hasFolder()) root.noteBadImage(panel.dispPath)
+            else root.recoverBackground(panel.dispPath)
+          }
         }
       }
 
@@ -1175,20 +1409,23 @@ Item {
         anchors.centerIn: parent
         width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
         height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-        source: root.imageUrl(panel.oldPath)
+        source: panel.sizeReady(panel.oldPath) ? root.imageUrl(panel.oldPath) : ""
+        sourceSize: panel.decodeSize(panel.oldPath)
         fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
         asynchronous: true
         cache: false
         smooth: true
-        mipmap: true
         visible: panel.oldPath !== "" && root.revealProgress < 1
+        onStatusChanged: panel.maybeStartReveal()
       }
 
       Item {
         id: incomingLayer
         anchors.fill: parent
-        visible: panel.incPath !== "" && incomingFrame.status === Image.Ready && (root.revealProgress >= 1 || root.revealArmed)
-        layer.enabled: panel.incPath !== "" && root.revealProgress < 1
+        visible: panel.incPath !== "" && incomingFrame.status === Image.Ready && (root.revealProgress >= 1 || panel.maskReady)
+        // The mask stays on until the base takes over: turning the layer off
+        // as the reveal ends redraws the frame unmasked mid-transition.
+        layer.enabled: panel.incPath !== "" && panel.maskReady
         layer.smooth: true
         layer.effect: MultiEffect {
           maskEnabled: true
@@ -1202,18 +1439,21 @@ Item {
           anchors.centerIn: parent
           width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
           height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-          source: root.imageUrl(panel.incPath)
+          source: panel.sizeReady(panel.incPath) ? root.imageUrl(panel.incPath) : ""
+          sourceSize: panel.decodeSize(panel.incPath)
           fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
           asynchronous: true
           cache: false
           smooth: true
-          mipmap: true
           // An incoming image that errors never reports ready, so the reveal
           // would sit armed until its timeout and then commit a blank layer.
           // Swap the path out instead.
           onStatusChanged: {
-            if (status === Image.Error) root.noteBadImage(panel.incPath)
-            else panel.reportIncomingReady()
+            if (status === Image.Error) {
+              if (root.hasFolder()) root.noteBadImage(panel.incPath)
+            } else {
+              panel.maybeStartReveal()
+            }
           }
         }
       }
@@ -1222,7 +1462,8 @@ Item {
         id: revealMask
         anchors.fill: parent
         visible: false
-        layer.enabled: true
+        // Only allocate the full-screen mask layer while a transition is active.
+        layer.enabled: panel.incPath !== ""
 
         readonly property real slant: -0.18
         readonly property real centerTop: width / 2 - slant * height / 2
@@ -1249,7 +1490,16 @@ Item {
       Connections {
         target: panel
         function onIncPathChanged() {
-          panel.reportIncomingReady()
+          panel.maskReady = false
+          panel.maybeStartReveal()
+        }
+      }
+
+      Connections {
+        target: root
+        function onBackgroundVersionChanged() {
+          panel.maskReady = false
+          panel.maybeStartReveal()
         }
       }
 
