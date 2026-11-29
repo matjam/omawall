@@ -7,6 +7,7 @@ FileView {
 
   property string pluginId: ""
   property var _settings: ({})
+  property string _settingsJson: "{}"
   readonly property var settings: _settings
   property bool reading: false
   property bool reloadPending: false
@@ -68,8 +69,12 @@ FileView {
     var config = null
     try { config = JSON.parse(text()) } catch (e) {}
     if (config && !Array.isArray(config) && typeof config === "object" && config.version === 1) {
-      var found = lookupSettings(config, pluginId)
-      _settings = found || ({})
+      var found = lookupSettings(config, pluginId) || ({})
+      var nextJson = JSON.stringify(found)
+      if (nextJson !== _settingsJson) {
+        _settingsJson = nextJson
+        _settings = found
+      }
     }
     finishReload()
   }

@@ -31,6 +31,7 @@ Item {
   readonly property string home: Quickshell.env("HOME")
   readonly property string stateHome: home + "/.local/state"
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
+  readonly property string currentThemeBackgrounds: stateHome + "/omarchy/current/theme/backgrounds"
 
   // ------------------------------------------------------------- settings
 
@@ -69,6 +70,28 @@ Item {
   // serialised form can, which is the difference between a rescan when the
   // folder is edited and a rescan every time anything anywhere is edited.
   readonly property string displayConfigKey: JSON.stringify(displayConfig)
+  readonly property bool legacyRecursive: setting("recursive", true) === true
+  property string appliedPoolKey: ""
+  property string appliedSelectionKey: ""
+  property bool preserveDisplayedAfterScan: false
+
+  function poolConfigKeyFor(keys) {
+    return JSON.stringify((keys || []).slice().sort())
+  }
+
+  function computePoolConfigKey() {
+    return poolConfigKeyFor(distinctPoolKeys())
+  }
+
+  function computeSelectionConfigKey() {
+    var names = screenNames().slice().sort()
+    var parts = []
+    for (var i = 0; i < names.length; i++) {
+      var c = configFor(names[i])
+      parts.push([names[i], c.mode, c.pinned, c.folder !== ""])
+    }
+    return JSON.stringify(parts)
+  }
 
   readonly property var defaultDisplayConfig: ({
     folder: "", recursive: true, mode: "shuffle", pinned: "", scaling: "zoom"
@@ -134,6 +157,30 @@ Item {
     if (mode === "actual") return natH
     if (mode === "fitWidth") return natH * (boxW / natW)
     return boxH
+  }
+
+  // Resolve the decode bounding box (in physical pixels) for a wallpaper.
+  // Returns { width: 0, height: 0 } when decoding should remain unconstrained
+  // (actual mode, already display-sized or smaller images, or probe failure in
+  // Stretch-based modes where a screen-sized box would distort aspect).
+  function decodeSizeFor(scaling, natW, natH, physW, physH) {
+    if (physW <= 0 || physH <= 0) return { width: 0, height: 0 }
+    if (scaling === "actual") return { width: 0, height: 0 }
+    if (natW <= 0 || natH <= 0) {
+      return scaling === "zoom" ? { width: physW, height: physH } : { width: 0, height: 0 }
+    }
+    if (scaling === "fitHeight") {
+      if (natH <= physH) return { width: 0, height: 0 }
+      return { width: Math.max(1, Math.round(natW * physH / natH)), height: physH }
+    }
+    if (scaling === "fitWidth") {
+      if (natW <= physW) return { width: 0, height: 0 }
+      return { width: physW, height: Math.max(1, Math.round(natH * physW / natW)) }
+    }
+    // zoom (PreserveAspectCrop): only cap when the image exceeds the screen on
+    // both axes; otherwise Qt would scale up or round fractional DPR.
+    if (natW <= physW || natH <= physH) return { width: 0, height: 0 }
+    return { width: physW, height: physH }
   }
 
   function distinctPoolKeys() {
@@ -221,6 +268,16 @@ Item {
   // Global-mode bookkeeping, kept so the stock symlink/theme paths behave
   // identically to upstream.
   property string currentBackground: ""
+  property string failedBackground: ""
+  property int recoverVersion: -1
+
+  // Native pixel size per wallpaper path, read from the file header before the
+  // image loads so oversized wallpapers decode at display size without
+  // upscaling smaller images.
+  property var nativeSizes: ({})
+  property var sizeQueue: []
+  property bool probeAvailable: true
+  property int probeSeq: 0
 
   property bool finishingTransition: false
   property int backgroundVersion: 0
@@ -229,17 +286,6 @@ Item {
   property string pendingColorsRaw: ""
   property string pendingShellRaw: ""
   property real revealProgress: 1
-
-  // Screen names whose base Image has finished loading the post-transition
-  // picture. The incoming layer is only torn down once every screen is done,
-  // otherwise a fast display drops back to the old image while a slow one is
-  // still decoding.
-  property var baseReady: ({})
-
-  // Screen names whose *incoming* image has decoded, plus the gate that lets
-  // every screen's incoming layer become visible at the same moment.
-  property var incomingReady: ({})
-  property bool revealArmed: false
 
   function imageUrl(path) {
     return Util.fileUrl(path)
@@ -290,20 +336,23 @@ Item {
     return poolFor(key).filter(function(p) { return !bad[p] })
   }
 
-  // Every usable image across every pool, for the status readout. Deduped:
-  // shared folders would otherwise be counted once per display using them.
-  function usablePool() {
+  // Count every usable image across every pool without building an
+  // intermediate array, for status IPC and bad-image checks. Deduped: shared
+  // folders would otherwise be counted once per display using them.
+  function usablePoolCount() {
+    var bad = badImages
     var seen = ({})
-    var out = []
+    var count = 0
     for (var key in pools) {
-      var list = usablePoolFor(key)
+      var list = pools[key] || []
       for (var i = 0; i < list.length; i++) {
-        if (seen[list[i]]) continue
-        seen[list[i]] = true
-        out.push(list[i])
+        var p = list[i]
+        if (bad[p] || seen[p]) continue
+        seen[p] = true
+        count += 1
       }
     }
-    return out
+    return count
   }
 
   // Scans run one at a time through a single Process rather than one Process
@@ -317,6 +366,7 @@ Item {
     // has since been repaired or replaced. The cost of being wrong is one
     // failed decode, after which it is skipped again.
     badImages = ({})
+    preserveDisplayedAfterScan = false
     if (scanProc.running) scanProc.running = false
     pools = ({})
     dealQueues = ({})
@@ -330,7 +380,11 @@ Item {
     if (scanProc.running) return
     if (!scanQueue.length) {
       poolLoaded = true
-      if (hasFolder()) shuffle(displayedIsEmpty())
+      var preserve = preserveDisplayedAfterScan
+      preserveDisplayedAfterScan = false
+      if (!hasFolder()) return
+      if (preserve) applySelectionChange()
+      else shuffle(displayedIsEmpty())
       return
     }
     var key = scanQueue[0]
@@ -441,9 +495,9 @@ Item {
         queue = dealQueues[key] || []
         if (!queue.length) break
       }
-      queue = queue.slice()
-      out.push(String(queue.shift()))
-      setQueue(key, queue)
+      var take = Math.min(count - out.length, queue.length)
+      for (var i = 0; i < take; i++) out.push(String(queue[i]))
+      setQueue(key, queue.slice(take))
     }
     return out
   }
@@ -568,6 +622,7 @@ Item {
     applyPerScreen(picks, instant === true)
     syncCurrentLink(picks)
     topUpQueues(picks)
+    if (instant === true || !hasIncoming()) preProbeNextPicks()
     if (autoTheme) requestTheme(primaryPick(picks))
   }
 
@@ -604,8 +659,7 @@ Item {
   // image was never visible.
   function replaceBadImage(path) {
     if (!hasFolder()) return
-    var usable = usablePool()
-    if (!usable.length) return
+    if (usablePoolCount() === 0) return
 
     var names = screenNames()
     var picks = ({})
@@ -643,6 +697,7 @@ Item {
     applyPerScreen(picks, true)
     syncCurrentLink(picks)
     topUpQueues(picks)
+    preProbeNextPicks()
     if (autoTheme) requestTheme(primaryPick(picks))
   }
 
@@ -747,21 +802,256 @@ Item {
 
   // --------------------------------------------------------- transitioning
 
+  // Parse batched `magick identify -ping -format "%[scene] %w %h %i\n"` output.
+  // Only scene 0 is recorded (so multi-frame GIFs do not overwrite frame 0 with
+  // sub-frame canvas dimensions). Because ImageMagick aborts left-to-right at
+  // the first unreadable/missing/colon-prefixed file, all paths parsed before
+  // the failure are kept, only the first unparsed path is marked failed (0x0),
+  // and any subsequent unparsed paths stay queued for retry.
+  function parseIdentifyBatch(output, batch) {
+    var wanted = ({})
+    for (var i = 0; i < batch.length; i++) wanted[batch[i]] = true
+
+    var resolved = ({})
+    var lines = String(output || "").split(/\r?\n/)
+    for (var j = 0; j < lines.length; j++) {
+      var line = lines[j]
+      if (!line) continue
+      var match = line.match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/)
+      if (!match || match[1] !== "0") continue
+      var width = parseInt(match[2], 10)
+      var height = parseInt(match[3], 10)
+      var path = match[4]
+      if (!wanted[path] || resolved[path] !== undefined) continue
+      if (width > 0 && height > 0) resolved[path] = { width: width, height: height }
+    }
+
+    var unparsed = []
+    for (var k = 0; k < batch.length; k++) {
+      if (resolved[batch[k]] === undefined) unparsed.push(batch[k])
+    }
+
+    return {
+      resolved: resolved,
+      failedPath: unparsed.length > 0 ? unparsed[0] : "",
+      remaining: unparsed.length > 1 ? unparsed.slice(1) : []
+    }
+  }
+
+  function recordNativeSizes(entries) {
+    var hasEntry = false
+    for (var k in entries) { hasEntry = true; break }
+    if (!hasEntry) return
+    var known = ({})
+    for (var existing in nativeSizes) known[existing] = nativeSizes[existing]
+    for (var path in entries) {
+      var sz = entries[path]
+      known[path] = {
+        width: (sz && sz.width > 0) ? sz.width : 0,
+        height: (sz && sz.height > 0) ? sz.height : 0
+      }
+    }
+    nativeSizes = known
+  }
+
+  function requestNativeSizes(paths) {
+    if (!paths || !paths.length) return
+    if (!probeAvailable) {
+      var fallback = ({})
+      for (var i = 0; i < paths.length; i++) {
+        var fp = String(paths[i] || "")
+        if (!fp || fp.charAt(0) !== "/" || nativeSizes[fp] !== undefined) continue
+        fallback[fp] = { width: 0, height: 0 }
+      }
+      recordNativeSizes(fallback)
+      return
+    }
+    var added = []
+    for (var j = 0; j < paths.length; j++) {
+      var p = String(paths[j] || "")
+      if (!p || p.charAt(0) !== "/" || nativeSizes[p] !== undefined) continue
+      if (sizeQueue.indexOf(p) !== -1 || added.indexOf(p) !== -1) continue
+      added.push(p)
+    }
+    if (!added.length) return
+    sizeQueue = sizeQueue.concat(added)
+    probeNextSize()
+  }
+
+  function requestNativeSize(path) {
+    requestNativeSizes([path])
+  }
+
+  function collectMapPaths(maps) {
+    var out = []
+    for (var m = 0; m < maps.length; m++) {
+      var map = maps[m]
+      if (!map) continue
+      for (var k in map) if (map[k]) out.push(map[k])
+    }
+    return out
+  }
+
+  function preProbeNextPicks() {
+    if (!hasFolder() || !poolLoaded) return
+    var picks = nextPicks()
+    var paths = collectMapPaths([picks])
+    if (paths.length) requestNativeSizes(paths)
+  }
+
+  function probeNextSize() {
+    if (sizeProbe.running || sizeQueue.length === 0) return
+    if (!probeAvailable) {
+      var pending = sizeQueue.slice()
+      sizeQueue = []
+      var fallback = ({})
+      for (var i = 0; i < pending.length; i++) {
+        if (nativeSizes[pending[i]] === undefined) fallback[pending[i]] = { width: 0, height: 0 }
+      }
+      recordNativeSizes(fallback)
+      return
+    }
+    var batch = sizeQueue.slice(0, 16)
+    probeSeq += 1
+    sizeProbe.seq = probeSeq
+    sizeProbe.batch = batch
+    sizeProbe.exited = false
+    sizeProbe.exitCode = -1
+    sizeProbe.streamDone = false
+    sizeProbe.output = ""
+    sizeProbe.command = ["magick", "identify", "-ping", "-format", "%[scene] %w %h %i\n", "--"].concat(batch)
+    sizeProbe.running = true
+  }
+
+  function finishSizeProbe() {
+    if (!sizeProbe.exited || !sizeProbe.streamDone) return
+    var batch = sizeProbe.batch || []
+    var done = ({})
+
+    if (!probeAvailable) {
+      var fallback = ({})
+      for (var i = 0; i < batch.length; i++) {
+        fallback[batch[i]] = { width: 0, height: 0 }
+        done[batch[i]] = true
+      }
+      recordNativeSizes(fallback)
+    } else {
+      var parsed = parseIdentifyBatch(sizeProbe.output, batch)
+      var updates = ({})
+      for (var p in parsed.resolved) {
+        updates[p] = parsed.resolved[p]
+        done[p] = true
+      }
+      if (parsed.failedPath) {
+        updates[parsed.failedPath] = { width: 0, height: 0 }
+        done[parsed.failedPath] = true
+      }
+      recordNativeSizes(updates)
+    }
+
+    sizeQueue = sizeQueue.filter(function(queued) { return !done[queued] })
+    sizeProbe.batch = []
+    probeNextSize()
+  }
+
+  function pruneNativeSizes() {
+    var kept = ({})
+    var keepPath = function(p) {
+      if (p && nativeSizes[p] !== undefined) kept[p] = nativeSizes[p]
+    }
+    var maps = [displayedMap, incomingMap, oldMap]
+    if (hasFolder()) maps.push(nextPicks())
+    for (var m = 0; m < maps.length; m++) {
+      for (var k in maps[m]) keepPath(maps[m][k])
+    }
+    for (var i = 0; i < sizeQueue.length; i++) keepPath(sizeQueue[i])
+    var activeBatch = sizeProbe.batch || []
+    for (var j = 0; j < activeBatch.length; j++) keepPath(activeBatch[j])
+    nativeSizes = kept
+  }
+
+  // Stock-mode recovery: a dangling symlink or deleted theme image resolves
+  // back through the background link or the current theme's backgrounds dir.
+  function recoverBackground(failedPath) {
+    if (hasFolder()) return
+    if (!failedPath || failedPath !== currentBackground) return
+    failedBackground = failedPath
+    if (recoverProc.running) return
+    recoverVersion = backgroundVersion
+    recoverProc.running = true
+  }
+
+  function finishRecovery(path) {
+    if (hasFolder()) return
+    path = String(path || "").trim()
+    var failedPath = failedBackground
+    failedBackground = ""
+    if (recoverVersion !== backgroundVersion) {
+      recoverBackground(failedPath)
+      return
+    }
+    if (!path || path === failedPath) return
+    applyGlobal("", path, path, true, true)
+  }
+
+  // Compute the per-screen transition maps. For animated transitions, only
+  // screens whose wallpaper actually changes enter nextIncoming/nextOld so
+  // pinned or unchanged displays stay completely idle. For instant transitions,
+  // merge with active displayed paths so unchanged screens are never blanked.
+  function diffPerScreenTransition(names, displayed, picks, instant) {
+    var nextDisplayed = ({})
+    var nextIncoming = ({})
+    var nextOld = ({})
+    var changed = false
+    var hasNextIncoming = false
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i]
+      var prev = (displayed && displayed[n]) ? String(displayed[n]) : ""
+      var pick = (picks && picks[n]) ? String(picks[n]) : ""
+      if (prev) nextDisplayed[n] = prev
+      if (pick !== prev) {
+        changed = true
+        if (pick) {
+          nextIncoming[n] = pick
+          hasNextIncoming = true
+        }
+        if (prev) nextOld[n] = prev
+      } else if (instant && pick) {
+        nextIncoming[n] = pick
+        hasNextIncoming = true
+      }
+    }
+    return {
+      nextDisplayed: nextDisplayed,
+      nextIncoming: nextIncoming,
+      nextOld: nextOld,
+      changed: changed,
+      hasNextIncoming: hasNextIncoming
+    }
+  }
+
   function beginTransition(nextDisplayed, nextIncoming, nextOld, instant) {
-    backgroundVersion += 1
+    // Batch-probe incoming paths first (since they gate the reveal) alongside
+    // any outgoing/displayed paths in a single magick invocation.
+    requestNativeSizes(collectMapPaths([nextIncoming, nextOld, nextDisplayed]))
+
+    failedBackground = ""
     revealStartedVersion = -1
-    baseReady = ({})
-    incomingReady = ({})
-    revealArmed = false
     revealAnimation.stop()
     revealArmTimeout.stop()
     finishingTransition = false
+    for (var panel of backgrounds.instances) panel.maskReady = false
 
     if (instant) {
-      displayedMap = nextIncoming
+      var merged = ({})
+      for (var dk in nextDisplayed) if (nextDisplayed[dk]) merged[dk] = nextDisplayed[dk]
+      for (var ik in nextIncoming) if (nextIncoming[ik]) merged[ik] = nextIncoming[ik]
+      displayedMap = merged
       incomingMap = ({})
       oldMap = ({})
       revealProgress = 1
+      backgroundVersion += 1
+      pruneNativeSizes()
       return
     }
 
@@ -769,20 +1059,16 @@ Item {
     oldMap = nextOld
     incomingMap = nextIncoming
     revealProgress = 0
+    backgroundVersion += 1
     revealArmTimeout.restart()
   }
 
   function applyPerScreen(picks, instant) {
-    var names = screenNames()
-    var nextOld = ({})
-    var changed = false
-    for (var i = 0; i < names.length; i++) {
-      var n = names[i]
-      nextOld[n] = displayedMap[n] || ""
-      if (picks[n] !== displayedMap[n]) changed = true
-    }
-    if (!changed && !instant) return
-    beginTransition(displayedMap, picks, nextOld, instant === true || displayedIsEmpty())
+    var isInstant = instant === true || displayedIsEmpty()
+    var diff = diffPerScreenTransition(screenNames(), displayedMap, picks, isInstant)
+    if (!diff.changed && !isInstant) return
+    if (!isInstant && !diff.hasNextIncoming) return
+    beginTransition(diff.nextDisplayed, diff.nextIncoming, diff.nextOld, isInstant)
   }
 
   // Stock single-image path: fill every screen with the same value.
@@ -792,6 +1078,7 @@ Item {
     fromPath = String(fromPath || "").trim()
     if (!path || (!force && finalPath === currentBackground)) return
     currentBackground = finalPath
+    if (finalPath !== path) requestNativeSize(finalPath)
 
     var names = screenNames()
     var nextIncoming = ({})
@@ -850,59 +1137,63 @@ Item {
     if (revealProgress >= 1) applyPendingTheme()
   }
 
-  // One shared revealProgress drives every screen, so the wipe may only start
-  // once all of them have decoded their incoming image. Arming on the first
-  // screen instead leaves the slower one hidden for the whole animation (its
-  // layer is gated on revealArmed) and popping in at the end — a wipe on one
-  // monitor and a hard cut on the other.
-  function noteIncomingReady(name) {
-    if (incomingReady[name]) return
-    var next = ({})
-    for (var k in incomingReady) next[k] = incomingReady[k]
-    next[name] = true
-    incomingReady = next
-    armRevealIfReady()
+  function hasIncoming() {
+    for (var k in incomingMap) if (incomingMap[k]) return true
+    return false
   }
 
-  function armRevealIfReady() {
-    if (revealStartedVersion === backgroundVersion) return
-    var names = screenNames()
-    if (!names.length) return
-    for (var i = 0; i < names.length; i++) if (!incomingReady[names[i]]) return
-    armReveal()
+  // Every screen slides together, so the reveal waits until each one has
+  // decoded its incoming frame. A screen that cannot decode in time, or at
+  // all, does not hold the others past the grace timeout; it joins the running
+  // reveal once its frame is ready.
+  function startReveal(panel) {
+    if (!hasIncoming()) return
+    if (revealStartedVersion === backgroundVersion) {
+      panel.maskReady = true
+      return
+    }
+    for (var other of backgrounds.instances) {
+      if (other.incPath !== "" && !other.incomingReady()) {
+        revealArmTimeout.start()
+        return
+      }
+    }
+    beginReveal()
   }
 
-  function armReveal() {
-    if (revealStartedVersion === backgroundVersion) return
-    revealStartedVersion = backgroundVersion
+  function beginReveal() {
+    if (!hasIncoming() || revealStartedVersion === backgroundVersion) return
     revealArmTimeout.stop()
-    revealArmed = true
+    revealStartedVersion = backgroundVersion
+    for (var panel of backgrounds.instances) {
+      if (panel.incomingReady()) panel.maskReady = true
+    }
     applyPendingTheme()
     revealAnimation.restart()
   }
 
   // A screen whose image fails to decode would otherwise hold the reveal
-  // forever, leaving the old wallpaper up. Arm anyway after a grace period.
+  // forever, leaving the old wallpaper up. Start anyway after a grace period.
   Timer {
     id: revealArmTimeout
     interval: 1500
     repeat: false
-    onTriggered: root.armReveal()
+    onTriggered: root.beginReveal()
   }
 
-  function noteBaseReady(name) {
+  // The incoming layer stays over base until base has drawn the new wallpaper
+  // on every screen for two rendered frames, preventing a 1-frame flash while
+  // still tearing down cleanly on cache hits and unchanged/pinned displays.
+  function maybeFinishTransition() {
     if (!finishingTransition) return
-    if (baseReady[name]) return
-    var next = ({})
-    for (var k in baseReady) next[k] = baseReady[k]
-    next[name] = true
-    baseReady = next
-
-    var names = screenNames()
-    for (var i = 0; i < names.length; i++) if (!next[names[i]]) return
+    for (var panel of backgrounds.instances) {
+      if (!panel.baseReady) return
+    }
     incomingMap = ({})
     oldMap = ({})
     finishingTransition = false
+    pruneNativeSizes()
+    preProbeNextPicks()
   }
 
   // --------------------------------------------------------------- actions
@@ -916,6 +1207,42 @@ Item {
 
   function openThemeSwitcher() {
     if (!themeSwitchProc.running) themeSwitchProc.running = true
+  }
+
+  Process {
+    id: sizeProbe
+    property int seq: 0
+    property var batch: []
+    property bool exited: false
+    property int exitCode: -1
+    property bool streamDone: false
+    property string output: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        sizeProbe.output = String(text || "")
+        sizeProbe.streamDone = true
+        root.finishSizeProbe()
+      }
+    }
+    onExited: function(code) {
+      sizeProbe.exited = true
+      sizeProbe.exitCode = code
+      root.finishSizeProbe()
+    }
+    onRunningChanged: {
+      if (!running && !exited && batch.length > 0) {
+        var failedSeq = seq
+        Qt.callLater(function() {
+          if (sizeProbe.seq !== failedSeq || sizeProbe.exited || sizeProbe.running) return
+          root.probeAvailable = false
+          sizeProbe.exited = true
+          sizeProbe.streamDone = true
+          sizeProbe.exitCode = -1
+          root.finishSizeProbe()
+        })
+      }
+    }
   }
 
   Process {
@@ -938,6 +1265,21 @@ Item {
         if (root.hasFolder()) return
         root.applyGlobal("", String(text || "").trim(), String(text || "").trim(), false, false)
       }
+    }
+  }
+
+  // The link's target when it exists, or else the theme's first background,
+  // so a link left dangling in stock mode still finds a wallpaper.
+  Process {
+    id: recoverProc
+    command: [
+      "bash", "-c",
+      'target=$(readlink -f "$1"); if [[ -e $target ]]; then echo "$target"; else ' +
+      'find "$2" -maxdepth 1 -type f \\( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" \\) | sort | head -n 1; fi',
+      "resolve", root.currentBackgroundLink, root.currentThemeBackgrounds
+    ]
+    stdout: StdioCollector {
+      onStreamFinished: root.finishRecovery(text)
     }
   }
 
@@ -1002,7 +1344,7 @@ Item {
         recursive: configFor(root.primaryScreenName()).recursive,
         perDisplay: root.perDisplay,
         intervalSec: root.intervalSec,
-        poolSize: root.usablePool().length,
+        poolSize: root.usablePoolCount(),
         skipped: Object.keys(root.badImages).length,
         queued: (root.dealQueues[root.poolKeyFor(root.primaryScreenName())] || []).length,
         screens: root.displayedMap,
@@ -1054,8 +1396,8 @@ Item {
     property: "revealProgress"
     from: 0
     to: 1
-    duration: 420
-    easing.type: Easing.InOutCubic
+    duration: Style.duration ? Style.duration(420) : 420
+    easing.type: Easing.OutCubic
     onFinished: {
       var names = root.screenNames()
       var next = ({})
@@ -1064,46 +1406,173 @@ Item {
         next[n] = root.incomingMap[n] || root.displayedMap[n] || ""
       }
       root.displayedMap = next
-      root.baseReady = ({})
       root.finishingTransition = true
       root.revealProgress = 1
+      // A base already holding the new background (pinned display or cache hit)
+      // stays ready, so no change of baseReady would end the transition.
+      Qt.callLater(root.maybeFinishTransition)
     }
   }
 
-  // Anything that changes which images belong in which pool. Debounced into
-  // one rebuild: editing a folder field emits a change per keystroke, and a
-  // single panel action can write several keys in a row.
+  // Coalesce config writes through one debounce timer so scaling edits do not
+  // rescan or reshuffle, mode/pinned edits apply without rescanning folders,
+  // and only folder/recursive changes rebuild pools.
   onDisplayConfigKeyChanged: configReload.restart()
   onPerDisplayConfigChanged: configReload.restart()
   onFolderChanged: configReload.restart()
+  onLegacyRecursiveChanged: configReload.restart()
   onPerDisplayChanged: if (hasFolder()) shuffle(false)
+
+  function handleConfigChange() {
+    var nextPoolKey = computePoolConfigKey()
+    var nextSelKey = computeSelectionConfigKey()
+    var poolChanged = nextPoolKey !== appliedPoolKey
+    var selChanged = nextSelKey !== appliedSelectionKey
+    appliedPoolKey = nextPoolKey
+    appliedSelectionKey = nextSelKey
+
+    if (!hasFolder()) {
+      if (poolChanged || selChanged || poolLoaded) {
+        poolLoaded = false
+        pools = ({})
+        dealQueues = ({})
+        refreshBackground()
+      }
+      return
+    }
+
+    if (poolChanged || (!poolLoaded && distinctPoolKeys().length > 0)) {
+      rescan()
+      return
+    }
+
+    if (selChanged) {
+      applySelectionChange()
+    }
+  }
+
+  function applySelectionChange() {
+    if (!hasFolder()) { refreshBackground(); return }
+    var names = screenNames()
+    if (!names.length) return
+
+    var picks = ({})
+    var avoid = []
+    for (var a = 0; a < names.length; a++) {
+      var showing = String(displayedMap[names[a]] || "")
+      if (showing && avoid.indexOf(showing) === -1) avoid.push(showing)
+    }
+
+    var needDealGroups = ({})
+    var needDealOrder = []
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i]
+      var cfg = configFor(n)
+      var cur = String(displayedMap[n] || "")
+      if (cfg.mode === "single") {
+        if (cfg.pinned !== "") picks[n] = cfg.pinned
+        else if (cur !== "") picks[n] = cur
+        continue
+      }
+      var key = poolKeyFor(n)
+      if (key === "") continue
+      if (cur !== "" && poolFor(key).indexOf(cur) !== -1) {
+        picks[n] = cur
+        continue
+      }
+      if (!needDealGroups[key]) { needDealGroups[key] = []; needDealOrder.push(key) }
+      needDealGroups[key].push(n)
+    }
+
+    for (var g = 0; g < needDealOrder.length; g++) {
+      var poolKey = needDealOrder[g]
+      var members = needDealGroups[poolKey]
+      if (!usablePoolFor(poolKey).length) continue
+      if (!perDisplay) {
+        var one = dealNext(poolKey, 1, avoid)[0] || ""
+        if (!one) continue
+        for (var m = 0; m < members.length; m++) picks[members[m]] = one
+        continue
+      }
+      var dealt = dealNext(poolKey, members.length, avoid)
+      if (!dealt.length) continue
+      for (var d = 0; d < members.length; d++) picks[members[d]] = dealt[d % dealt.length]
+    }
+
+    if (!perDisplay) {
+      var sharedPick = ({})
+      for (var s = 0; s < names.length; s++) {
+        var sn = names[s]
+        var sc = configFor(sn)
+        if (sc.mode !== "shuffle") continue
+        var sk = poolKeyFor(sn)
+        if (sk === "") continue
+        if (sharedPick[sk] === undefined && picks[sn]) sharedPick[sk] = picks[sn]
+        else if (sharedPick[sk]) picks[sn] = sharedPick[sk]
+      }
+    }
+
+    var hasAny = false
+    for (var k in picks) { hasAny = true; break }
+    if (!hasAny) return
+
+    applyPerScreen(picks, displayedIsEmpty())
+    syncCurrentLink(picks)
+    topUpQueues(picks)
+    if (!hasIncoming()) preProbeNextPicks()
+    if (autoTheme) requestTheme(primaryPick(picks))
+  }
+
+  function handleScreensChanged() {
+    if (!hasFolder()) { refreshBackground(); return }
+    appliedPoolKey = computePoolConfigKey()
+    appliedSelectionKey = computeSelectionConfigKey()
+
+    var missing = []
+    var keys = distinctPoolKeys()
+    for (var i = 0; i < keys.length; i++) {
+      if (pools[keys[i]] === undefined && scanQueue.indexOf(keys[i]) === -1 && scanningKey !== keys[i]) {
+        missing.push(keys[i])
+      }
+    }
+    if (missing.length) {
+      preserveDisplayedAfterScan = !displayedIsEmpty()
+      scanQueue = scanQueue.concat(missing)
+      drainScans()
+      return
+    }
+    if (!poolLoaded && keys.length > 0) {
+      rescan()
+      return
+    }
+    applySelectionChange()
+  }
 
   Timer {
     id: configReload
     interval: 250
     repeat: false
-    onTriggered: {
-      root.poolLoaded = false
-      if (root.hasFolder()) root.rescan()
-      else root.refreshBackground()
-    }
+    onTriggered: root.handleConfigChange()
   }
 
   Connections {
     target: Quickshell
-    // A newly-plugged display has no pick yet; deal it one.
+    // A newly-plugged display has no pick yet; scan only missing folders and
+    // deal only for the new display without reshuffling existing ones.
     function onScreensChanged() {
-      if (root.hasFolder()) root.shuffle(true)
-      else root.refreshBackground()
+      root.handleScreensChanged()
     }
   }
 
   Component.onCompleted: {
+    appliedPoolKey = computePoolConfigKey()
+    appliedSelectionKey = computeSelectionConfigKey()
     if (hasFolder()) rescan()
     else refreshBackground()
   }
 
   Variants {
+    id: backgrounds
     model: Quickshell.screens
 
     PanelWindow {
@@ -1133,14 +1602,57 @@ Item {
       // leaving a black desktop until omarchy-shell is restarted.
       updatesEnabled: true
 
-      // Report readiness unconditionally — not gated on revealProgress, which
-      // is what previously starved the second monitor of its reveal.
-      function reportIncomingReady() {
-        if (!panel.incPath) return
-        if (incomingFrame.status !== Image.Ready) return
+      property bool maskReady: false
+      // A function, not a binding: onStatusChanged can run before a binding
+      // on the same status has caught up.
+      function incomingReady() {
+        return panel.incPath !== "" && incomingFrame.status === Image.Ready
+      }
+
+      property int readyFrames: 0
+      readonly property bool baseReady: dispPath === ""
+        || (base.status === Image.Ready && readyFrames >= 2)
+        || base.status === Image.Error
+
+      onBaseReadyChanged: root.maybeFinishTransition()
+
+      FrameAnimation {
+        running: base.status === Image.Ready && panel.readyFrames < 2
+        onTriggered: panel.readyFrames += 1
+      }
+
+      // Wait for the window's physical size and the wallpaper's native header
+      // size before decoding so oversized wallpapers decode at display size
+      // without ever upscaling smaller images.
+      readonly property bool sized: width > 0 && height > 0
+      readonly property real dpr: (screen && screen.devicePixelRatio > 0) ? screen.devicePixelRatio : 1
+      readonly property int decodeWidth: sized ? Math.ceil(width * dpr) : 0
+      readonly property int decodeHeight: sized ? Math.ceil(height * dpr) : 0
+
+      function sizeReady(path) {
+        if (!sized || !path) return false
+        if (String(path).charAt(0) !== "/") return true
+        return root.nativeSizes[path] !== undefined
+      }
+
+      function decodeSize(path) {
+        if (!sized || !path) return Qt.size(0, 0)
+        var info = root.nativeSizes[path]
+        var sz = root.decodeSizeFor(
+          panel.scaling,
+          info ? info.width : 0,
+          info ? info.height : 0,
+          decodeWidth,
+          decodeHeight
+        )
+        return Qt.size(sz.width, sz.height)
+      }
+
+      function maybeStartReveal() {
+        if (!incomingReady() || root.revealProgress >= 1 || maskReady) return
         Qt.callLater(function() {
-          if (!panel.incPath || incomingFrame.status !== Image.Ready) return
-          root.noteIncomingReady(panel.screenKey)
+          if (!incomingReady() || root.revealProgress >= 1 || maskReady) return
+          root.startReveal(panel)
         })
       }
 
@@ -1158,37 +1670,49 @@ Item {
         anchors.centerIn: parent
         width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
         height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-        source: root.imageUrl(panel.dispPath)
+        source: panel.sizeReady(panel.dispPath) ? root.imageUrl(panel.dispPath) : ""
+        sourceSize: panel.decodeSize(panel.dispPath)
         fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
         asynchronous: true
         cache: true
         smooth: true
-        mipmap: true
+        onSourceChanged: panel.readyFrames = 0
         onStatusChanged: {
-          if (status === Image.Ready) root.noteBaseReady(panel.screenKey)
-          else if (status === Image.Error) root.noteBadImage(panel.dispPath)
+          panel.readyFrames = 0
+          if (status === Image.Error) {
+            if (root.hasFolder()) root.noteBadImage(panel.dispPath)
+            else root.recoverBackground(panel.dispPath)
+          }
         }
       }
 
       Image {
         id: oldFrame
+        // Only needed when an external caller explicitly transitions from a
+        // path other than what base already renders underneath incomingLayer.
+        readonly property bool needsOldFrame: panel.oldPath !== ""
+          && panel.oldPath !== panel.dispPath
+          && root.revealProgress < 1
         anchors.centerIn: parent
         width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
         height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-        source: root.imageUrl(panel.oldPath)
+        source: needsOldFrame && panel.sizeReady(panel.oldPath) ? root.imageUrl(panel.oldPath) : ""
+        sourceSize: panel.decodeSize(panel.oldPath)
         fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
         asynchronous: true
         cache: false
         smooth: true
-        mipmap: true
-        visible: panel.oldPath !== "" && root.revealProgress < 1
+        visible: needsOldFrame
+        onStatusChanged: panel.maybeStartReveal()
       }
 
       Item {
         id: incomingLayer
         anchors.fill: parent
-        visible: panel.incPath !== "" && incomingFrame.status === Image.Ready && (root.revealProgress >= 1 || root.revealArmed)
-        layer.enabled: panel.incPath !== "" && root.revealProgress < 1
+        visible: panel.incPath !== "" && incomingFrame.status === Image.Ready && (root.revealProgress >= 1 || panel.maskReady)
+        // The mask stays on until the base takes over: turning the layer off
+        // as the reveal ends redraws the frame unmasked mid-transition.
+        layer.enabled: panel.incPath !== "" && panel.maskReady
         layer.smooth: true
         layer.effect: MultiEffect {
           maskEnabled: true
@@ -1202,18 +1726,21 @@ Item {
           anchors.centerIn: parent
           width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
           height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-          source: root.imageUrl(panel.incPath)
+          source: panel.sizeReady(panel.incPath) ? root.imageUrl(panel.incPath) : ""
+          sourceSize: panel.decodeSize(panel.incPath)
           fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
           asynchronous: true
-          cache: false
+          cache: true
           smooth: true
-          mipmap: true
           // An incoming image that errors never reports ready, so the reveal
           // would sit armed until its timeout and then commit a blank layer.
           // Swap the path out instead.
           onStatusChanged: {
-            if (status === Image.Error) root.noteBadImage(panel.incPath)
-            else panel.reportIncomingReady()
+            if (status === Image.Error) {
+              if (root.hasFolder()) root.noteBadImage(panel.incPath)
+            } else {
+              panel.maybeStartReveal()
+            }
           }
         }
       }
@@ -1222,7 +1749,8 @@ Item {
         id: revealMask
         anchors.fill: parent
         visible: false
-        layer.enabled: true
+        // Only allocate the full-screen mask layer while a transition is active.
+        layer.enabled: panel.incPath !== ""
 
         readonly property real slant: -0.18
         readonly property real centerTop: width / 2 - slant * height / 2
@@ -1249,7 +1777,16 @@ Item {
       Connections {
         target: panel
         function onIncPathChanged() {
-          panel.reportIncomingReady()
+          panel.maskReady = false
+          panel.maybeStartReveal()
+        }
+      }
+
+      Connections {
+        target: root
+        function onBackgroundVersionChanged() {
+          panel.maskReady = false
+          panel.maybeStartReveal()
         }
       }
 
