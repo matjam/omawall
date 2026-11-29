@@ -129,3 +129,63 @@ test('Background.qml enforces upstream memory, layer, and teardown invariants', 
     'stock-mode dangling symlink recovery is present',
   );
 });
+
+const diffPerScreenTransition = qmlFunction(bgSource, 'diffPerScreenTransition');
+
+test('diffPerScreenTransition keeps unchanged/pinned monitors out of animated incomingMap', () => {
+  const diff = plain(diffPerScreenTransition(
+    ['DP-2', 'HDMI-A-1'],
+    { 'DP-2': '/a.png', 'HDMI-A-1': '/b.png' },
+    { 'DP-2': '/a.png', 'HDMI-A-1': '/c.png' },
+    false,
+  ));
+  assert.equal(diff.changed, true);
+  assert.equal(diff.hasNextIncoming, true);
+  assert.deepEqual(diff.nextIncoming, { 'HDMI-A-1': '/c.png' });
+  assert.deepEqual(diff.nextOld, { 'HDMI-A-1': '/b.png' });
+  assert.deepEqual(diff.nextDisplayed, { 'DP-2': '/a.png', 'HDMI-A-1': '/b.png' });
+});
+
+test('diffPerScreenTransition preserves unchanged monitors during instant transitions', () => {
+  const diff = plain(diffPerScreenTransition(
+    ['DP-2', 'HDMI-A-1'],
+    { 'DP-2': '/a.png', 'HDMI-A-1': '/b.png' },
+    { 'DP-2': '/a.png', 'HDMI-A-1': '/c.png' },
+    true,
+  ));
+  assert.equal(diff.changed, true);
+  assert.deepEqual(diff.nextIncoming, { 'DP-2': '/a.png', 'HDMI-A-1': '/c.png' });
+  assert.deepEqual(diff.nextDisplayed, { 'DP-2': '/a.png', 'HDMI-A-1': '/b.png' });
+});
+
+test('diffPerScreenTransition reports unchanged when all screens keep current image', () => {
+  const diff = plain(diffPerScreenTransition(
+    ['DP-2', 'HDMI-A-1'],
+    { 'DP-2': '/a.png', 'HDMI-A-1': '/b.png' },
+    { 'DP-2': '/a.png', 'HDMI-A-1': '/b.png' },
+    false,
+  ));
+  assert.equal(diff.changed, false);
+  assert.equal(diff.hasNextIncoming, false);
+  assert.deepEqual(diff.nextIncoming, {});
+});
+
+test('Background.qml eliminates redundant folder-shuffle decodes', () => {
+  assert.ok(
+    /readonly property bool needsOldFrame:\s*panel\.oldPath\s*!==\s*""[\s\S]*?panel\.oldPath\s*!==\s*panel\.dispPath/.test(bgSource),
+    'oldFrame is skipped whenever oldPath already matches base dispPath',
+  );
+  assert.ok(
+    /id:\s*oldFrame[\s\S]*?source:\s*needsOldFrame\s*&&\s*panel\.sizeReady\(panel\.oldPath\)/.test(bgSource),
+    'oldFrame.source stays empty when needsOldFrame is false',
+  );
+  assert.ok(
+    /id:\s*incomingFrame[\s\S]*?cache:\s*true/.test(bgSource),
+    'incomingFrame enables QQuickPixmapCache so base handoff is a cache hit',
+  );
+  assert.ok(
+    /function onBackgroundVersionChanged\(\)[\s\S]*?panel\.maybeStartReveal\(\)/.test(bgSource),
+    'panel re-checks incoming readiness on backgroundVersion changes',
+  );
+});
+

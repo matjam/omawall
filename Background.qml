@@ -869,6 +869,42 @@ Item {
     applyGlobal("", path, path, true, true)
   }
 
+  // Compute the per-screen transition maps. For animated transitions, only
+  // screens whose wallpaper actually changes enter nextIncoming/nextOld so
+  // pinned or unchanged displays stay completely idle. For instant transitions,
+  // merge with active displayed paths so unchanged screens are never blanked.
+  function diffPerScreenTransition(names, displayed, picks, instant) {
+    var nextDisplayed = ({})
+    var nextIncoming = ({})
+    var nextOld = ({})
+    var changed = false
+    var hasNextIncoming = false
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i]
+      var prev = (displayed && displayed[n]) ? String(displayed[n]) : ""
+      var pick = (picks && picks[n]) ? String(picks[n]) : ""
+      if (prev) nextDisplayed[n] = prev
+      if (pick !== prev) {
+        changed = true
+        if (pick) {
+          nextIncoming[n] = pick
+          hasNextIncoming = true
+        }
+        if (prev) nextOld[n] = prev
+      } else if (instant && pick) {
+        nextIncoming[n] = pick
+        hasNextIncoming = true
+      }
+    }
+    return {
+      nextDisplayed: nextDisplayed,
+      nextIncoming: nextIncoming,
+      nextOld: nextOld,
+      changed: changed,
+      hasNextIncoming: hasNextIncoming
+    }
+  }
+
   function beginTransition(nextDisplayed, nextIncoming, nextOld, instant) {
     // Probe incoming paths first since they gate the reveal, then any
     // outgoing/displayed paths so instant transitions never stall.
@@ -884,7 +920,10 @@ Item {
     for (var panel of backgrounds.instances) panel.maskReady = false
 
     if (instant) {
-      displayedMap = nextIncoming
+      var merged = ({})
+      for (var dk in nextDisplayed) if (nextDisplayed[dk]) merged[dk] = nextDisplayed[dk]
+      for (var ik in nextIncoming) if (nextIncoming[ik]) merged[ik] = nextIncoming[ik]
+      displayedMap = merged
       incomingMap = ({})
       oldMap = ({})
       revealProgress = 1
@@ -902,16 +941,11 @@ Item {
   }
 
   function applyPerScreen(picks, instant) {
-    var names = screenNames()
-    var nextOld = ({})
-    var changed = false
-    for (var i = 0; i < names.length; i++) {
-      var n = names[i]
-      nextOld[n] = displayedMap[n] || ""
-      if (picks[n] !== displayedMap[n]) changed = true
-    }
-    if (!changed && !instant) return
-    beginTransition(displayedMap, picks, nextOld, instant === true || displayedIsEmpty())
+    var isInstant = instant === true || displayedIsEmpty()
+    var diff = diffPerScreenTransition(screenNames(), displayedMap, picks, isInstant)
+    if (!diff.changed && !isInstant) return
+    if (!isInstant && !diff.hasNextIncoming) return
+    beginTransition(diff.nextDisplayed, diff.nextIncoming, diff.nextOld, isInstant)
   }
 
   // Stock single-image path: fill every screen with the same value.
@@ -1406,16 +1440,21 @@ Item {
 
       Image {
         id: oldFrame
+        // Only needed when an external caller explicitly transitions from a
+        // path other than what base already renders underneath incomingLayer.
+        readonly property bool needsOldFrame: panel.oldPath !== ""
+          && panel.oldPath !== panel.dispPath
+          && root.revealProgress < 1
         anchors.centerIn: parent
         width: root.scaledW(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
         height: root.scaledH(panel.scaling, implicitWidth, implicitHeight, parent.width, parent.height)
-        source: panel.sizeReady(panel.oldPath) ? root.imageUrl(panel.oldPath) : ""
+        source: needsOldFrame && panel.sizeReady(panel.oldPath) ? root.imageUrl(panel.oldPath) : ""
         sourceSize: panel.decodeSize(panel.oldPath)
         fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
         asynchronous: true
         cache: false
         smooth: true
-        visible: panel.oldPath !== "" && root.revealProgress < 1
+        visible: needsOldFrame
         onStatusChanged: panel.maybeStartReveal()
       }
 
@@ -1443,7 +1482,7 @@ Item {
           sourceSize: panel.decodeSize(panel.incPath)
           fillMode: panel.scaling === "zoom" ? Image.PreserveAspectCrop : Image.Stretch
           asynchronous: true
-          cache: false
+          cache: true
           smooth: true
           // An incoming image that errors never reports ready, so the reveal
           // would sit armed until its timeout and then commit a blank layer.
