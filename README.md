@@ -15,8 +15,8 @@ desktop theme can follow along.
 
 - **Per-display configuration** — each screen gets its own folder, mode and
   scaling, or share one configuration across all of them.
-- **Shuffle or pin** — rotate a folder, or hold one image chosen from a
-  thumbnail grid. Mix the two across screens.
+- **Shuffle or pin** — rotate a folder, or hold one image chosen through your
+  system file chooser. Mix the two across screens.
 - **Four scaling modes** — zoom, fit height, fit width, or actual size.
 - **Every image before any repeat** — picks come off a shuffled queue that only
   reshuffles when it empties.
@@ -68,7 +68,7 @@ Click the wallpaper icon in the bar. Three tabs: **Displays**, **Shuffling**,
 | Configure each display separately | off | On: a tab per display. Off: one shared configuration. |
 | Folder | _empty_ | Where images come from. Empty = theme backgrounds. |
 | Search subfolders | on | Scan recursively. |
-| Mode | Shuffle | **Single** pins one image, chosen from a thumbnail grid. |
+| Mode | Shuffle | **Single** pins one image, chosen through your system file chooser. |
 | Scaling | Zoom | Zoom, Fit ↕, Fit ↔, or Actual. |
 
 **Shuffling** — global:
@@ -105,7 +105,7 @@ button is not shown.
 Middle-click the bar icon for the same thing. Hovering it shows a thumbnail of
 what each display is about to get.
 
-Keys while the panel is open: `n` next image · `r` rescan · `b` browse ·
+Keys while the panel is open: `n` next image · `r` rescan · `b` browse folder / choose image ·
 `t` generate theme
 
 ```bash
@@ -162,8 +162,9 @@ bin/omawall-generate-theme --image ~/Pictures/wall.jpg --mode dark [--no-apply]
 
 ## Requirements
 
-Omarchy Quattro · `zenity` for the Browse button (ships with Omarchy) ·
-`matugen` for theme generation only.
+Omarchy Quattro · `zenity` for the folder and image file dialogs (ships with
+Omarchy, routed through the XDG desktop portal file chooser) · `matugen` for
+theme generation only.
 
 matugen is GPL-2.0 and omawall is MIT; omawall only executes it as a separate
 process, so the licenses stay independent. No network access, and nothing is
