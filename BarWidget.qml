@@ -248,6 +248,104 @@ Panel {
     return screens[0]
   }
 
+  // Read-only spatial layout for the hover preview map, modeled on Omarchy's
+  // monitor LayoutMap. Scales real screen geometry proportionally into
+  // (maxWidth, maxHeight) and falls back to side-by-side tiles if compositor
+  // coordinates overlap (e.g. mirrored outputs).
+  function computeDisplayLayout(screens, maxWidth, maxHeight, gap) {
+    var maxW = Math.max(1, Number(maxWidth) || 1)
+    var maxH = Math.max(1, Number(maxHeight) || 1)
+    var inset = Math.max(0, Number(gap) || 0)
+    var rects = []
+    for (var i = 0; screens && i < screens.length; i++) {
+      var s = screens[i]
+      var w = Number(s && s.width) || 0
+      var h = Number(s && s.height) || 0
+      if (w <= 0 || h <= 0) continue
+      rects.push({
+        name: String(s.name || ""),
+        x: Number(s.x) || 0,
+        y: Number(s.y) || 0,
+        w: w,
+        h: h
+      })
+    }
+    if (!rects.length) return { width: 0, height: 0, items: [] }
+
+    var hasOverlap = false
+    for (var a = 0; a < rects.length && !hasOverlap; a++) {
+      for (var b = a + 1; b < rects.length; b++) {
+        if (rects[a].x < rects[b].x + rects[b].w && rects[b].x < rects[a].x + rects[a].w
+            && rects[a].y < rects[b].y + rects[b].h && rects[b].y < rects[a].y + rects[a].h) {
+          hasOverlap = true
+          break
+        }
+      }
+    }
+    if (hasOverlap) {
+      var tall = 0
+      for (var t = 0; t < rects.length; t++) tall = Math.max(tall, rects[t].h)
+      var spacer = Math.round(tall * 0.06)
+      var cursorX = 0
+      for (var f = 0; f < rects.length; f++) {
+        rects[f].x = cursorX
+        rects[f].y = Math.round((tall - rects[f].h) / 2)
+        cursorX += rects[f].w + spacer
+      }
+    }
+
+    var minX = Infinity, minY = Infinity, maxRight = -Infinity, maxBottom = -Infinity
+    for (var k = 0; k < rects.length; k++) {
+      minX = Math.min(minX, rects[k].x)
+      minY = Math.min(minY, rects[k].y)
+      maxRight = Math.max(maxRight, rects[k].x + rects[k].w)
+      maxBottom = Math.max(maxBottom, rects[k].y + rects[k].h)
+    }
+    var spanW = Math.max(1, maxRight - minX)
+    var spanH = Math.max(1, maxBottom - minY)
+    var ratio = Math.min(maxW / spanW, maxH / spanH)
+    var totalW = spanW * ratio
+    var totalH = spanH * ratio
+    var offsetX = (maxW - totalW) / 2
+    var pad = rects.length > 1 ? inset : 0
+
+    var items = []
+    for (var m = 0; m < rects.length; m++) {
+      var r = rects[m]
+      items.push({
+        name: r.name,
+        x: Math.round(offsetX + (r.x - minX) * ratio),
+        y: Math.round((r.y - minY) * ratio),
+        width: Math.max(16, Math.round(r.w * ratio - pad)),
+        height: Math.max(16, Math.round(r.h * ratio - pad))
+      })
+    }
+    return {
+      width: Math.round(totalW),
+      height: Math.max(16, Math.round(totalH)),
+      items: items
+    }
+  }
+
+  function hoverScreens() {
+    var screens = Quickshell.screens || []
+    var out = []
+    for (var i = 0; i < screens.length; i++) {
+      out.push({
+        name: String(screens[i].name),
+        x: Number(screens[i].x) || 0,
+        y: Number(screens[i].y) || 0,
+        width: Number(screens[i].width) || 0,
+        height: Number(screens[i].height) || 0
+      })
+    }
+    if (out.length) return out
+    for (var j = 0; j < nextEntries.length; j++) {
+      out.push({ name: nextEntries[j].screen, x: j * 16, y: 0, width: 16, height: 9 })
+    }
+    return out
+  }
+
   // Reported by the service, so the picker lists the outputs it will actually
   // choose between rather than the bar's own view of them.
   property var displays: []
@@ -713,10 +811,11 @@ Panel {
         id: previewColumn
         x: previewCard.contentLeftInset
         y: previewCard.contentTopInset
-        width: Style.space(250)
+        width: Style.space(260)
         spacing: Style.space(8)
 
         Text {
+          textFormat: Text.PlainText
           text: root.previewTitle
           color: previewCard.text
           font.family: root.fontFamily
@@ -727,6 +826,7 @@ Panel {
         Text {
           visible: root.previewNote !== ""
           width: parent.width
+          textFormat: Text.PlainText
           text: root.previewNote
           color: previewCard.dim
           font.family: root.fontFamily
@@ -735,63 +835,141 @@ Panel {
         }
 
         Text {
-          visible: root.nextEntries.length > 0
+          visible: root.canAdvance && root.nextEntries.length > 0
+          textFormat: Text.PlainText
           text: "Next Images"
           color: previewCard.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
         }
 
-        Repeater {
-          model: root.nextEntries
+        // Read-only spatial monitor map showing upcoming images in each
+        // monitor's actual orientation and relative position. Images decode
+        // lazily only while the popup is visible, while box geometry stays
+        // fixed so popup anchoring is exact on the first frame.
+        Item {
+          id: hoverLayoutMap
+          visible: root.canAdvance && root.nextEntries.length > 0 && layout.items.length > 0
+          width: previewColumn.width
+          height: layout.height
 
-          Row {
-            id: entry
-            required property var modelData
-            width: previewColumn.width
-            spacing: Style.space(8)
+          readonly property var layout: root.computeDisplayLayout(
+            root.hoverScreens(),
+            previewColumn.width,
+            Style.space(130),
+            Style.space(3)
+          )
 
-            // Decoded at thumbnail size, not full resolution: a 4K wallpaper
-            // decoded to fill 90 pixels would cost tens of megabytes to draw
-            // something the size of a postage stamp.
+          Repeater {
+            model: hoverLayoutMap.layout.items
+
             Rectangle {
-              width: Style.space(90)
-              height: Math.round(width * 9 / 16)
-              color: "transparent"
+              id: monitorTile
+              required property var modelData
+
+              readonly property string nextPath: String(root.nextPicks[modelData.name] || "")
+              readonly property var cfg: root.configFor(modelData.name)
+              readonly property bool isPinned: cfg.mode === "single"
+
+              x: modelData.x
+              y: modelData.y
+              width: modelData.width
+              height: modelData.height
+              radius: Style.cornerRadius > 0 ? Style.space(3) : 0
+              color: Style.hoverFillFor(previewCard.text, Color.accent)
+              border.width: 1
+              border.color: nextPath !== ""
+                ? Qt.darker(previewCard.text, 1.35)
+                : Qt.darker(previewCard.text, 1.65)
               clip: true
 
+              // Decoded at thumbnail size and only while the hover popup is
+              // actually visible so hidden bar instances hold no textures.
               Image {
                 anchors.fill: parent
-                source: Util.fileUrl(entry.modelData.path)
+                anchors.margins: 1
+                visible: monitorTile.nextPath !== ""
+                source: (preview.visible && monitorTile.nextPath !== "")
+                  ? Util.fileUrl(monitorTile.nextPath)
+                  : ""
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
-                cache: true
-                sourceSize.width: 240
+                cache: false
+                sourceSize: Qt.size(320, 320)
+              }
+
+              Rectangle {
+                visible: monitorTile.nextPath !== ""
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 1
+                height: Math.min(parent.height - 2, tileNameLabel.implicitHeight + Style.space(4))
+                color: Qt.rgba(0, 0, 0, 0.58)
+
+                Text {
+                  id: tileNameLabel
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(6)
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: monitorTile.modelData.name
+                  color: "#ffffff"
+                  font.family: root.fontFamily
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  elide: Text.ElideRight
+                }
+              }
+
+              Column {
+                visible: monitorTile.nextPath === ""
+                anchors.centerIn: parent
+                width: parent.width - Style.space(6)
+                spacing: Style.space(1)
+
+                Text {
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: monitorTile.modelData.name
+                  color: previewCard.text
+                  font.family: root.fontFamily
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: monitorTile.isPinned ? "pinned" : "theme"
+                  color: previewCard.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Math.max(8, Style.font.caption - 2)
+                  elide: Text.ElideRight
+                }
               }
             }
+          }
+        }
 
-            Column {
-              width: previewColumn.width - Style.space(98)
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(2)
+        Column {
+          visible: root.canAdvance && root.nextEntries.length > 0
+          width: previewColumn.width
+          spacing: Style.space(2)
 
-              Text {
-                width: parent.width
-                text: entry.modelData.screen
-                color: previewCard.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                elide: Text.ElideRight
-              }
+          Repeater {
+            model: root.nextEntries
 
-              Text {
-                width: parent.width
-                text: entry.modelData.file
-                color: previewCard.text
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-                elide: Text.ElideMiddle
-              }
+            Text {
+              required property var modelData
+              width: previewColumn.width
+              textFormat: Text.PlainText
+              text: modelData.screen + "  ·  " + modelData.file
+              color: previewCard.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideMiddle
             }
           }
         }
@@ -799,6 +977,7 @@ Panel {
         Text {
           visible: root.canAdvance
           width: parent.width
+          textFormat: Text.PlainText
           text: "middle click to change to next image"
           color: previewCard.dim
           font.family: root.fontFamily
@@ -1294,6 +1473,7 @@ Panel {
             Text {
               required property var modelData
               width: column.width
+              textFormat: Text.PlainText
               text: modelData.screen + "  ·  " + modelData.file
               color: Qt.darker(root.fg, 1.6)
               font.family: root.fontFamily

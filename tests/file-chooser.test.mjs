@@ -27,6 +27,7 @@ const helpers = extractHelpers([
   'folderDialogCommand',
   'imageDialogCommand',
   'fitPreviewSize',
+  'computeDisplayLayout',
 ]);
 
 test('expandHome resolves ~ and ~/ paths', () => {
@@ -107,7 +108,70 @@ test('fitPreviewSize matches landscape, portrait, ultrawide, and fallback aspect
   );
 });
 
-test('BarWidget.qml removes GridView gallery, routes dialogs via XDG portal, and decodes preview lazily', () => {
+test('computeDisplayLayout scales heterogeneous landscape + portrait monitors and handles overlaps', () => {
+  // Empty input
+  assert.deepEqual(plain(helpers.computeDisplayLayout([], 260, 130, 3)), {
+    width: 0,
+    height: 0,
+    items: [],
+  });
+
+  // Single 16:9 monitor centered horizontally with no gap inset
+  const single = plain(
+    helpers.computeDisplayLayout(
+      [{ name: 'eDP-1', x: 0, y: 0, width: 1920, height: 1080 }],
+      260,
+      130,
+      3,
+    ),
+  );
+  assert.equal(single.items.length, 1);
+  assert.equal(single.items[0].width, 231);
+  assert.equal(single.items[0].height, 130);
+  assert.equal(single.items[0].x, 14);
+  assert.equal(single.items[0].y, 0);
+
+  // Landscape DP-2 beside vertical HDMI-A-1 preserves relative position and orientation
+  const mixed = plain(
+    helpers.computeDisplayLayout(
+      [
+        { name: 'DP-2', x: 0, y: 704, width: 2048, height: 1152 },
+        { name: 'HDMI-A-1', x: 2048, y: 0, width: 1080, height: 2560 },
+      ],
+      260,
+      130,
+      3,
+    ),
+  );
+  assert.equal(mixed.items.length, 2);
+  const dp = mixed.items[0];
+  const hdmi = mixed.items[1];
+  assert.ok(dp.width > dp.height, 'landscape monitor stays wider than tall');
+  assert.ok(hdmi.height > hdmi.width, 'portrait monitor stays taller than wide');
+  assert.ok(hdmi.x >= dp.x + dp.width, 'portrait monitor stays to the right of landscape monitor');
+  assert.ok(dp.y > hdmi.y, 'landscape monitor preserves vertical offset');
+  assert.ok(mixed.height <= 130 && mixed.width <= 260, 'layout fits inside bounds');
+
+  // Overlapping/mirrored screens fall back to clean non-overlapping side-by-side layout
+  const mirrored = plain(
+    helpers.computeDisplayLayout(
+      [
+        { name: 'DP-1', x: 0, y: 0, width: 1920, height: 1080 },
+        { name: 'HDMI-1', x: 0, y: 0, width: 1920, height: 1080 },
+      ],
+      260,
+      130,
+      3,
+    ),
+  );
+  assert.equal(mirrored.items.length, 2);
+  assert.ok(
+    mirrored.items[1].x >= mirrored.items[0].x + mirrored.items[0].width,
+    'overlapping displays do not stack on top of each other',
+  );
+});
+
+test('BarWidget.qml removes GridView gallery, routes dialogs via XDG portal, and decodes previews lazily', () => {
   assert.doesNotMatch(barWidgetSource, /\bGridView\b/);
   assert.doesNotMatch(barWidgetSource, /\bpickerImages\b/);
   assert.doesNotMatch(barWidgetSource, /\bhead -500\b/);
@@ -115,5 +179,14 @@ test('BarWidget.qml removes GridView gallery, routes dialogs via XDG portal, and
   assert.match(barWidgetSource, /id:\s*imagePickProc[\s\S]*?GDK_DEBUG:\s*"portals"[\s\S]*?GTK_USE_PORTAL:\s*"1"/);
   assert.match(barWidgetSource, /Util\.fileUrl\(root\.expandHome\(root\.current\.pinned\)\)/);
   assert.match(barWidgetSource, /id:\s*pinnedPreview[\s\S]*?root\.opened\s*&&\s*root\.tab\s*===\s*"displays"/);
-  assert.match(barWidgetSource, /textFormat:\s*Text\.PlainText/);
+
+  // Hover layout map is read-only and gates thumbnail decoding on preview.visible (B4)
+  const mapMatch = barWidgetSource.match(/id:\s*hoverLayoutMap[\s\S]*?id:\s*panel/);
+  assert.ok(mapMatch, 'BarWidget.qml defines hoverLayoutMap before panel');
+  assert.match(mapMatch[0], /source:\s*\(preview\.visible\s*&&\s*monitorTile\.nextPath\s*!==\s*""\)/);
+  assert.match(mapMatch[0], /cache:\s*false/);
+  assert.doesNotMatch(mapMatch[0], /\bMouseArea\b|\bDragHandler\b/);
+
+  // Dynamic filename displays enforce Text.PlainText
+  assert.match(barWidgetSource, /textFormat:\s*Text\.PlainText\s*\n\s*text:\s*modelData\.screen\s*\+\s*"  ·  "\s*\+\s*modelData\.file/);
 });
