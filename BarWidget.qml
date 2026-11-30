@@ -83,7 +83,8 @@ Panel {
   // rather than merging into it. Seeding from the resolved config also folds
   // any legacy top-level settings into the new shape on the first edit, which
   // is the only migration this needs.
-  function persistDisplay(key, value) {
+  function persistDisplayFor(targetKey, key, value) {
+    var target = String(targetKey || editingKey || "all")
     var dc = ({})
     var existing = displayConfig
     if (existing && typeof existing === "object") {
@@ -95,9 +96,13 @@ Panel {
         }
       }
     }
-    if (!dc[editingKey]) dc[editingKey] = configFor(editingKey)
-    dc[editingKey][key] = value
+    if (!dc[target]) dc[target] = configFor(target)
+    dc[target][key] = value
     persist("displayConfig", dc)
+  }
+
+  function persistDisplay(key, value) {
+    persistDisplayFor(editingKey, key, value)
   }
 
   readonly property var scalingOptions: [
@@ -162,39 +167,86 @@ Panel {
     return name === resolvedPrimary ? "★ " + name : name
   }
 
-  // ------------------------------------------------------------- the picker
+  // ----------------------------------------------------------- file chooser
 
-  property var pickerImages: []
+  readonly property string home: Quickshell.env("HOME")
+  property string _dialogTargetKey: ""
 
-  // Listed by the widget rather than taken from the service's pool: the pool
-  // holds only what the *service* is configured to use, and the picker has to
-  // show the folder being edited, which may be a different display's.
-  function loadPicker() {
-    var folder = String(current.folder || "").trim()
-    if (folder === "" || pickerProc.running) { pickerImages = []; return }
-    pickerProc.command = ["bash", "-c",
-      "find -L " + Util.shellQuote(folder) + (current.recursive ? "" : " -maxdepth 1") +
-      " -type f \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif'" +
-      " -o -iname '*.bmp' -o -iname '*.webp' \\) 2>/dev/null | sort | head -500"]
-    pickerProc.running = true
+  function expandHome(path) {
+    if (!path) return ""
+    if (path === "~") return home
+    if (path.indexOf("~/") === 0) return home + path.substring(1)
+    return path
   }
 
-  Process {
-    id: pickerProc
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        root.pickerImages = String(text || "").split("\n").filter(function(p) { return p !== "" })
-      }
+  function parentDirOf(path) {
+    var p = expandHome(String(path || "").trim())
+    if (p === "") return ""
+    var idx = p.lastIndexOf("/")
+    if (idx < 0) return ""
+    return idx === 0 ? "/" : p.substring(0, idx)
+  }
+
+  function dirArg(path) {
+    var p = expandHome(String(path || "").trim())
+    if (p === "") return ""
+    var stripped = p.replace(/\/+$/, "")
+    return stripped === "" ? "/" : stripped + "/"
+  }
+
+  function folderDialogCommand(folder) {
+    var cmd = ["zenity", "--file-selection", "--directory",
+      "--title=Choose a wallpaper folder"]
+    var start = dirArg(folder)
+    if (start !== "") cmd.push("--filename=" + start)
+    return cmd
+  }
+
+  function imageDialogCommand(pinned, folder) {
+    var cmd = ["zenity", "--file-selection",
+      "--title=Choose a wallpaper",
+      "--file-filter=Images | *.jpg *.jpeg *.png *.gif *.bmp *.webp *.JPG *.JPEG *.PNG *.GIF *.BMP *.WEBP",
+      "--file-filter=All files | *"]
+    var start = dirArg(parentDirOf(pinned)) || dirArg(folder)
+    if (start !== "") cmd.push("--filename=" + start)
+    return cmd
+  }
+
+  // Fit a preview card snugly to the pinned image's natural aspect ratio,
+  // falling back to the selected monitor's aspect ratio before an image loads.
+  function fitPreviewSize(natW, natH, fallbackW, fallbackH, maxWidth, maxHeight, minWidth, minHeight) {
+    var maxW = Math.max(1, Number(maxWidth) || 1)
+    var maxH = Math.max(1, Number(maxHeight) || 1)
+    var minW = Math.min(maxW, Math.max(1, Number(minWidth) || 1))
+    var minH = Math.min(maxH, Math.max(1, Number(minHeight) || 1))
+    var hasNat = Number(natW) > 0 && Number(natH) > 0
+    var refW = hasNat ? Number(natW) : (Number(fallbackW) > 0 ? Number(fallbackW) : 16)
+    var refH = hasNat ? Number(natH) : (Number(fallbackH) > 0 ? Number(fallbackH) : 9)
+    var ratio = refW / refH
+    var w = maxW
+    var h = w / ratio
+    if (h > maxH) {
+      h = maxH
+      w = h * ratio
     }
+    w = Math.max(minW, Math.min(maxW, Math.round(w)))
+    h = Math.max(minH, Math.min(maxH, Math.round(h)))
+    return { width: w, height: h }
   }
 
-  // The picker shows the folder of whichever display is being edited, so it
-  // has to reload when either changes -- not only when single mode is chosen.
-  // Guarded: both fire while the component is still being built, before the
-  // `current` binding has produced anything to read.
-  onEditingChanged: if (current && current.mode === "single") loadPicker()
-  onDisplayConfigChanged: if (current && current.mode === "single") loadPicker()
+  function screenForKey(key) {
+    var screens = Quickshell.screens || []
+    if (!screens.length) return null
+    if (key && key !== "all") {
+      for (var i = 0; i < screens.length; i++)
+        if (String(screens[i].name) === key) return screens[i]
+    }
+    if (resolvedPrimary !== "") {
+      for (var j = 0; j < screens.length; j++)
+        if (String(screens[j].name) === resolvedPrimary) return screens[j]
+    }
+    return screens[0]
+  }
 
   // Reported by the service, so the picker lists the outputs it will actually
   // choose between rather than the bar's own view of them.
@@ -263,10 +315,13 @@ Panel {
     return false
   }
 
-  readonly property bool anyFolderSet: {
+  readonly property bool anyWallpaperConfigured: {
     var keys = displayKeysInUse()
-    for (var i = 0; i < keys.length; i++)
-      if (String(configFor(keys[i]).folder).trim() !== "") return true
+    for (var i = 0; i < keys.length; i++) {
+      var c = configFor(keys[i])
+      if (String(c.folder).trim() !== "" || (c.mode === "single" && String(c.pinned).trim() !== ""))
+        return true
+    }
     return false
   }
 
@@ -292,7 +347,7 @@ Panel {
   // themselves.
   readonly property string previewNote: {
     if (!canAdvance)
-      return anyFolderSet
+      return anyWallpaperConfigured
         ? "Every display is pinned to one image."
         : "Using the current theme's backgrounds."
     if (!nextEntries.length) return "No images to deal yet."
@@ -392,29 +447,41 @@ Panel {
   // ----------------------------------------------------------------- actions
 
   function browse() {
-    if (browseProc.running) return
+    if (browseProc.running || imagePickProc.running) return
     // Choosing the dialog supersedes anything half-typed in the field.
     root.folderEdited = false
+    root._dialogTargetKey = root.editingKey
 
     // Close before launching, not because the dialog needs it but because the
-    // panel holds exclusive keyboard focus while it is open. zenity maps behind
-    // that and comes up unfocused; the click needed to focus it then lands
-    // outside the panel's card and dismisses it anyway. Standing aside first
-    // lets the dialog take focus normally and turns a panel that gets knocked
-    // over into one that hands off deliberately. It comes back in onExited.
+    // panel holds exclusive keyboard focus while it is open. The file chooser
+    // maps behind that and comes up unfocused; the click needed to focus it
+    // then lands outside the panel's card and dismisses it anyway. Standing
+    // aside first lets the dialog take focus normally and turns a panel that
+    // gets knocked over into one that hands off deliberately. It comes back
+    // in onExited.
     root.close()
 
-    var cmd = ["zenity", "--file-selection", "--directory",
-      "--title=Choose a wallpaper folder"]
-    if (root.current.folder !== "") cmd.push("--filename=" + root.current.folder + "/")
-    browseProc.command = cmd
+    browseProc.command = folderDialogCommand(root.current.folder)
     browseProc.running = true
+  }
+
+  function chooseImage() {
+    if (browseProc.running || imagePickProc.running) return
+    root._dialogTargetKey = root.editingKey
+    root.close()
+    imagePickProc.command = imageDialogCommand(root.current.pinned, root.current.folder)
+    imagePickProc.running = true
   }
 
   // Cancelling zenity exits nonzero with no stdout, which lands here as an
   // empty string — treated the same as "no change".
+  // GDK_DEBUG=portals (GTK 4) and GTK_USE_PORTAL=1 (GTK 3) route
+  // GtkFileChooserNative through org.freedesktop.portal.FileChooser so Omarchy
+  // opens Folio (or the user's configured portal file chooser) and falls back
+  // to GTK automatically when no portal is available.
   Process {
     id: browseProc
+    environment: ({ GDK_DEBUG: "portals", GTK_USE_PORTAL: "1" })
     // Come back whether a folder was chosen or the dialog was cancelled: the
     // dialog is an excursion from the panel, so returning to it is what the
     // gesture implies either way. stdout is delivered before exit, so by now
@@ -437,7 +504,29 @@ Panel {
         var picked = String(text || "").trim()
         if (picked === "") return
         root.folderEdited = false
-        root.persistDisplay("folder", picked)
+        root.persistDisplayFor(root._dialogTargetKey, "folder", picked)
+      }
+    }
+  }
+
+  Process {
+    id: imagePickProc
+    environment: ({ GDK_DEBUG: "portals", GTK_USE_PORTAL: "1" })
+    onExited: if (!root.opened) root.open()
+
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var err = String(text || "").trim()
+        if (err !== "") console.warn("omawall: zenity: " + err)
+      }
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var picked = String(text || "").trim()
+        if (picked === "") return
+        root.persistDisplayFor(root._dialogTargetKey, "pinned", picked)
       }
     }
   }
@@ -747,7 +836,10 @@ Panel {
       onTextKey: function(t) {
         if (t === "n" || t === "N") root.nextImage()
         else if (t === "r" || t === "R") root.rescanNow()
-        else if (t === "b" || t === "B") root.browse()
+        else if (t === "b" || t === "B") {
+          if (root.current.mode === "single") root.chooseImage()
+          else root.browse()
+        }
         else if (t === "t" || t === "T") root.generateThemeNow()
       }
 
@@ -819,81 +911,6 @@ Panel {
           }
 
           PanelSectionHeader {
-            text: "FOLDER"
-            foreground: root.fg
-            fontFamily: root.fontFamily
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-
-            TextField {
-              id: folderField
-              width: parent.width - browseButton.implicitWidth - parent.spacing
-              foreground: root.fg
-              placeholderText: "~/Pictures/wallpapers"
-              // Only a keystroke counts as an edit. Assigning text from the
-              // setting must not arm the write-back.
-              onTextChanged: if (activeFocus) root.folderEdited = true
-              onAccepted: {
-                root.folderEdited = false
-                root.persistDisplay("folder", text.trim())
-              }
-              // editingFinished fires on any focus loss, including the panel
-              // being dismissed because the file dialog took focus. Writing
-              // back unconditionally there is what made Browse… look broken:
-              // the field still held the old path and overwrote the one just
-              // chosen.
-              onEditingFinished: {
-                if (!root.folderEdited) return
-                root.folderEdited = false
-                if (text.trim() !== root.current.folder) root.persistDisplay("folder", text.trim())
-              }
-            }
-
-            Button {
-              id: browseButton
-              text: "Browse…"
-              bordered: true
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              anchors.verticalCenter: parent.verticalCenter
-              onClicked: root.browse()
-            }
-          }
-
-          Text {
-            width: parent.width
-            text: root.statusLine
-            color: Qt.darker(root.fg, 1.5)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-
-          Button {
-            visible: root.current.folder !== ""
-            text: "Clear folder (use theme backgrounds)"
-            bordered: true
-            leftAlign: true
-            width: parent.width
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            onClicked: root.persistDisplay("folder", "")
-          }
-
-          Toggle {
-            width: parent.width
-            label: "Search subfolders"
-            description: "Include images nested below the chosen folder."
-            checked: root.current.recursive
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            onClicked: root.persistDisplay("recursive", !root.current.recursive)
-          }
-
-          PanelSectionHeader {
             text: "MODE"
             foreground: root.fg
             fontFamily: root.fontFamily
@@ -906,78 +923,206 @@ Panel {
             foreground: root.fg
             fontFamily: root.fontFamily
             onChanged: function(v) {
-              var mode = String(v).toLowerCase()
-              root.persistDisplay("mode", mode)
-              if (mode === "single") root.loadPicker()
+              root.persistDisplay("mode", String(v).toLowerCase())
             }
           }
 
-          // The picker. Thumbnails come straight off disk, and GridView only
-          // instantiates the delegates in view, so a folder of hundreds costs
-          // a screenful of decodes rather than hundreds.
-          Rectangle {
+          Column {
+            visible: root.current.mode !== "single"
+            width: parent.width
+            spacing: Style.space(12)
+
+            PanelSectionHeader {
+              text: "FOLDER"
+              foreground: root.fg
+              fontFamily: root.fontFamily
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              TextField {
+                id: folderField
+                width: parent.width - browseButton.implicitWidth - parent.spacing
+                foreground: root.fg
+                placeholderText: "~/Pictures/wallpapers"
+                // Only a keystroke counts as an edit. Assigning text from the
+                // setting must not arm the write-back.
+                onTextChanged: if (activeFocus) root.folderEdited = true
+                onAccepted: {
+                  root.folderEdited = false
+                  root.persistDisplay("folder", text.trim())
+                }
+                // editingFinished fires on any focus loss, including the panel
+                // being dismissed because the file dialog took focus. Writing
+                // back unconditionally there is what made Browse… look broken:
+                // the field still held the old path and overwrote the one just
+                // chosen.
+                onEditingFinished: {
+                  if (!root.folderEdited) return
+                  root.folderEdited = false
+                  if (text.trim() !== root.current.folder) root.persistDisplay("folder", text.trim())
+                }
+              }
+
+              Button {
+                id: browseButton
+                text: "Browse…"
+                bordered: true
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: root.browse()
+              }
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.statusLine
+              color: Qt.darker(root.fg, 1.5)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Button {
+              visible: root.current.folder !== ""
+              text: "Clear folder (use theme backgrounds)"
+              bordered: true
+              leftAlign: true
+              width: parent.width
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              onClicked: root.persistDisplay("folder", "")
+            }
+
+            Toggle {
+              width: parent.width
+              label: "Search subfolders"
+              description: "Include images nested below the chosen folder."
+              checked: root.current.recursive
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              onClicked: root.persistDisplay("recursive", !root.current.recursive)
+            }
+          }
+
+          // Single-image preview + system file chooser. Delegating image
+          // browsing to the desktop's file chooser (via XDG portal) avoids
+          // decoding hundreds of full-resolution wallpapers inside the shell
+          // process and removes any folder-size cap.
+          Column {
             visible: root.current.mode === "single"
             width: parent.width
-            height: Style.space(220)
-            color: "transparent"
-            border.width: Style.normalBorderWidth
-            border.color: Qt.darker(root.fg, 2.0)
+            spacing: Style.space(10)
 
-            GridView {
-              id: picker
-              anchors.fill: parent
-              anchors.margins: Style.space(4)
-              clip: true
-              cellWidth: Math.floor((width - 1) / 3)
-              cellHeight: Math.round(cellWidth * 9 / 16)
-              model: root.pickerImages
+            PanelSectionHeader {
+              text: "IMAGE"
+              foreground: root.fg
+              fontFamily: root.fontFamily
+            }
 
-              delegate: Item {
-                required property var modelData
-                width: picker.cellWidth
-                height: picker.cellHeight
+            Item {
+              id: singlePreviewWrap
+              width: parent.width
+              height: previewFrame.height
+
+              readonly property var fallbackScreen: root.screenForKey(root.editingKey)
+              readonly property bool imageReady: pinnedPreview.active && pinnedPreview.status === Image.Ready
+              readonly property var previewDims: root.fitPreviewSize(
+                imageReady ? pinnedPreview.implicitWidth : 0,
+                imageReady ? pinnedPreview.implicitHeight : 0,
+                fallbackScreen ? fallbackScreen.width : 16,
+                fallbackScreen ? fallbackScreen.height : 9,
+                singlePreviewWrap.width,
+                imageReady ? Style.space(180) : Style.space(140),
+                imageReady ? Style.space(56) : Math.min(singlePreviewWrap.width, Style.space(180)),
+                imageReady ? Style.space(48) : Style.space(80)
+              )
+
+              Rectangle {
+                id: previewFrame
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: singlePreviewWrap.previewDims.width
+                height: singlePreviewWrap.previewDims.height
+                radius: Style.cornerRadius > 0 ? Style.space(3) : 0
+                color: "transparent"
+                border.width: Style.normalBorderWidth
+                border.color: Qt.darker(root.fg, 2.0)
+                clip: true
 
                 Image {
+                  id: pinnedPreview
+                  readonly property bool active: root.opened && root.tab === "displays"
+                    && root.current.mode === "single" && root.current.pinned !== ""
                   anchors.fill: parent
-                  anchors.margins: Style.space(3)
-                  source: "file://" + modelData
-                  fillMode: Image.PreserveAspectCrop
+                  anchors.margins: Style.normalBorderWidth
+                  visible: active && status === Image.Ready
+                  source: active ? Util.fileUrl(root.expandHome(root.current.pinned)) : ""
+                  fillMode: Image.PreserveAspectFit
                   asynchronous: true
-                  cache: true
-                  // Decode at thumbnail size rather than full resolution:
-                  // without this a grid of 4K wallpapers would decode hundreds
-                  // of megabytes to draw a few hundred pixels.
-                  sourceSize.width: 320
-                  clip: true
+                  cache: false
+                  sourceSize: Qt.size(640, 640)
+                }
 
-                  Rectangle {
-                    anchors.fill: parent
-                    color: "transparent"
-                    border.width: Style.normalBorderWidth * 2
-                    border.color: Color.accent
-                    visible: root.current.pinned === modelData
-                  }
+                Text {
+                  visible: root.current.pinned === "" || (pinnedPreview.active && pinnedPreview.status === Image.Error)
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(20)
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: root.current.pinned === ""
+                    ? "No image chosen yet.\nClick to pick a wallpaper."
+                    : "Could not load image."
+                  color: Qt.darker(root.fg, 1.5)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
                 }
 
                 MouseArea {
                   anchors.fill: parent
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: root.persistDisplay("pinned", String(modelData))
+                  onClicked: root.chooseImage()
                 }
               }
             }
-          }
 
-          Text {
-            visible: root.current.mode === "single"
-            width: parent.width
-            text: root.current.pinned === ""
-              ? "No image chosen yet."
-              : root.current.pinned.substring(root.current.pinned.lastIndexOf("/") + 1)
-            color: Qt.darker(root.fg, 1.5)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            elide: Text.ElideMiddle
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Button {
+                id: chooseImageButton
+                text: root.current.pinned === "" ? "Choose image…" : "Change image…"
+                bordered: true
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                onClicked: root.chooseImage()
+              }
+
+              Button {
+                visible: root.current.pinned !== ""
+                text: "Clear"
+                bordered: true
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                onClicked: root.persistDisplay("pinned", "")
+              }
+            }
+
+            Text {
+              visible: root.current.pinned !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.current.pinned.substring(root.current.pinned.lastIndexOf("/") + 1)
+              color: Qt.darker(root.fg, 1.5)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideMiddle
+            }
           }
 
           PanelSectionHeader {
